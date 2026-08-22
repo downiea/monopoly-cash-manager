@@ -580,9 +580,10 @@ function App() {
     }
 
     const movePlayerUp = (playerId: number) => {
-      const currentIndex = gameState.turn_order.indexOf(playerId)
+      const turnOrder = gameState?.turn_order ?? []
+      const currentIndex = turnOrder.indexOf(playerId)
       if (currentIndex > 0) {
-        const newOrder = [...gameState.turn_order]
+        const newOrder = [...turnOrder]
         newOrder[currentIndex] = newOrder[currentIndex - 1]
         newOrder[currentIndex - 1] = playerId
         reorderPlayers(newOrder)
@@ -590,9 +591,10 @@ function App() {
     }
 
     const movePlayerDown = (playerId: number) => {
-      const currentIndex = gameState.turn_order.indexOf(playerId)
-      if (currentIndex < gameState.turn_order.length - 1) {
-        const newOrder = [...gameState.turn_order]
+      const turnOrder = gameState?.turn_order ?? []
+      const currentIndex = turnOrder.indexOf(playerId)
+      if (currentIndex < turnOrder.length - 1) {
+        const newOrder = [...turnOrder]
         newOrder[currentIndex] = newOrder[currentIndex + 1]
         newOrder[currentIndex + 1] = playerId
         reorderPlayers(newOrder)
@@ -600,7 +602,7 @@ function App() {
     }
 
     const getPlayerById = (playerId: number) => {
-      return gameState.players.find(p => p.id === playerId)
+      return gameState?.players.find(p => p.id === playerId)
     }
 
     if (!gameState) {
