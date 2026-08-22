@@ -8,7 +8,20 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { Users, Building2, Train, Zap, ParkingCircle, Banknote, Home, Hotel, RefreshCw, ArrowRightLeft, Plus, CircleDollarSign, Receipt, Settings, MoreHorizontal, ChevronRight, ChevronUp, ChevronDown, Play } from 'lucide-react'
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+const DEFAULT_DEV_API_PORT = '8000'
+
+function resolveApiUrl(): string {
+  const configured = import.meta.env.VITE_API_URL
+  if (configured) return configured
+  // Dev server runs on a different port than the API; in a production build the
+  // API is served from the same origin as the app.
+  if (import.meta.env.DEV) {
+    return `${window.location.protocol}//${window.location.hostname}:${DEFAULT_DEV_API_PORT}`
+  }
+  return ''
+}
+
+const API_URL = resolveApiUrl()
 
 const DEFAULT_PREDEFINED_AMOUNTS = [10, 15, 50, 100, 200]
 
@@ -193,13 +206,18 @@ function App() {
         fetch(`${API_URL}/game/state`),
         fetch(`${API_URL}/transactions`)
       ])
+      if (!stateResponse.ok || !transactionsResponse.ok) {
+        const failed = !stateResponse.ok ? stateResponse : transactionsResponse
+        throw new Error(`${failed.url} returned ${failed.status}`)
+      }
       const stateData = await stateResponse.json()
       const transactionsData = await transactionsResponse.json()
       setGameState(stateData)
       setTransactions(transactionsData.transactions || [])
       setError(null)
-      } catch {
-        setError('Failed to fetch game state')
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err)
+        setError(`Failed to fetch game state from ${API_URL || window.location.origin}: ${detail}`)
       }
     }, [])
 
@@ -562,9 +580,10 @@ function App() {
     }
 
     const movePlayerUp = (playerId: number) => {
-      const currentIndex = gameState.turn_order.indexOf(playerId)
+      const turnOrder = gameState?.turn_order ?? []
+      const currentIndex = turnOrder.indexOf(playerId)
       if (currentIndex > 0) {
-        const newOrder = [...gameState.turn_order]
+        const newOrder = [...turnOrder]
         newOrder[currentIndex] = newOrder[currentIndex - 1]
         newOrder[currentIndex - 1] = playerId
         reorderPlayers(newOrder)
@@ -572,9 +591,10 @@ function App() {
     }
 
     const movePlayerDown = (playerId: number) => {
-      const currentIndex = gameState.turn_order.indexOf(playerId)
-      if (currentIndex < gameState.turn_order.length - 1) {
-        const newOrder = [...gameState.turn_order]
+      const turnOrder = gameState?.turn_order ?? []
+      const currentIndex = turnOrder.indexOf(playerId)
+      if (currentIndex < turnOrder.length - 1) {
+        const newOrder = [...turnOrder]
         newOrder[currentIndex] = newOrder[currentIndex + 1]
         newOrder[currentIndex + 1] = playerId
         reorderPlayers(newOrder)
@@ -582,13 +602,32 @@ function App() {
     }
 
     const getPlayerById = (playerId: number) => {
-      return gameState.players.find(p => p.id === playerId)
+      return gameState?.players.find(p => p.id === playerId)
     }
 
     if (!gameState) {
     return (
-      <div className="min-h-screen bg-gray-100 flex items-center justify-center">
-        <div className="text-xl">Loading...</div>
+      <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4">
+        {error ? (
+          <Card className="max-w-lg">
+            <CardHeader>
+              <CardTitle>Cannot reach the backend</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <p className="text-sm text-gray-700 break-words">{error}</p>
+              <p className="text-sm text-gray-600">
+                Start the API with <code>poetry run fastapi dev app/main.py</code> in{' '}
+                <code>monopoly-backend</code>, or set <code>VITE_API_URL</code> if it runs elsewhere.
+              </p>
+              <Button onClick={fetchGameState}>
+                <RefreshCw className="h-4 w-4 mr-1" />
+                Retry
+              </Button>
+            </CardContent>
+          </Card>
+        ) : (
+          <div className="text-xl">Loading...</div>
+        )}
       </div>
     )
   }
