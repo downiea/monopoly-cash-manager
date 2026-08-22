@@ -61,6 +61,11 @@ A comprehensive cash manager for the Monopoly board game with a React frontend a
 
    The frontend will be available at http://localhost:5173
 
+   The frontend talks to the backend on port 8000 of whatever host the page is
+   served from. To use it from another device on your network, start the backend
+   with `poetry run fastapi dev app/main.py --host 0.0.0.0` and open the Network
+   URL that Vite prints. Set `VITE_API_URL` if the backend runs elsewhere.
+
 ### Running as Combined App
 
 To serve the frontend from the backend (single server):
