@@ -141,6 +141,27 @@ is_pid_running() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
+is_service_pid() {
+  local service="$1"
+  local pid="$2"
+  if ! is_pid_running "$pid"; then
+    return 1
+  fi
+  local cmdline
+  cmdline="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+  if [ -z "$cmdline" ]; then
+    return 1
+  fi
+  if [ "$service" = "backend" ]; then
+    printf '%s\n' "$cmdline" | grep -Eq '(fastapi[[:space:]]+(dev|run)[[:space:]]+([^[:space:]]*/)?app/main\.py|uvicorn.*app\.main:app)'
+  else
+    if printf '%s\n' "$cmdline" | grep -Eq '(npm.*run[[:space:]]+dev|/node_modules/\.bin/vite|vite/bin/vite\.js)'; then
+      return 0
+    fi
+    printf '%s\n' "$cmdline" | grep -Eq '(^|/)npm([[:space:]]|$)' && pid_in_dir "$pid" "$FRONTEND_DIR"
+  fi
+}
+
 read_tracked_pid() {
   local service="$1"
   local pid_file="$RUN_DIR/${service}.pid"
@@ -149,11 +170,11 @@ read_tracked_pid() {
   fi
   local pid
   pid="$(cat "$pid_file" 2>/dev/null || true)"
-  if is_pid_running "$pid"; then
+  if is_service_pid "$service" "$pid"; then
     echo "$pid"
     return 0
   fi
-  rm -f "$pid_file" "$RUN_DIR/${service}.port"
+  rm -f "$pid_file" "$RUN_DIR/${service}.port" "$RUN_DIR/${service}.api_url"
   return 1
 }
 
@@ -165,18 +186,27 @@ read_tracked_port() {
   fi
 }
 
+pid_in_dir() {
+  local pid="$1"
+  local target_dir="$2"
+  local cwd=""
+  if command -v lsof >/dev/null 2>&1; then
+    cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1 || true)"
+  elif [ -L "/proc/$pid/cwd" ]; then
+    cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+  fi
+  [ "$cwd" = "$target_dir" ]
+}
+
 find_untracked_pids() {
   local service="$1"
   local tracked_pid="${2:-}"
   local match_dir
-  local match_pattern
 
   if [ "$service" = "backend" ]; then
     match_dir="$BACKEND_DIR"
-    match_pattern="fastapi|uvicorn"
   else
     match_dir="$FRONTEND_DIR"
-    match_pattern="vite"
   fi
 
   local ignore_pids=" $$ "
@@ -188,20 +218,46 @@ find_untracked_pids() {
     done
   fi
 
-  ps -eo pid=,args= 2>/dev/null | \
-    MATCH_DIR="$match_dir" MATCH_PAT="$match_pattern" IGNORE_PIDS="$ignore_pids" awk '
+  local candidates
+  candidates="$(ps -eo pid=,args= 2>/dev/null | \
+    SERVICE="$service" IGNORE_PIDS="$ignore_pids" awk '
       BEGIN {
-        dir = ENVIRON["MATCH_DIR"]
-        pat = ENVIRON["MATCH_PAT"]
+        svc = ENVIRON["SERVICE"]
         ign = ENVIRON["IGNORE_PIDS"]
       }
       {
         pid = $1
         if (index(ign, " " pid " ") > 0) next
-        if ($2 == "awk" || $2 ~ /\/awk$/) next
-        if (index($0, dir) > 0 && $0 ~ pat) print pid
+        line = $0
+        sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", line)
+        if (svc == "backend") {
+          if (line ~ /^(.*\/)?(python[0-9.]*|poetry|fastapi|uvicorn)[[:space:]]/ &&
+              line ~ /(fastapi[[:space:]]+(dev|run)[[:space:]]+([^[:space:]]*\/)?app\/main\.py|uvicorn.*app\.main:app)/) {
+            print pid
+          }
+        } else {
+          if (line ~ /^(.*\/)?(node|npm|vite)[[:space:]]/ &&
+              line ~ /(\/node_modules\/\.bin\/vite|vite\/bin\/vite\.js|npm.*run[[:space:]]+dev)/) {
+            print pid
+          }
+        }
       }
-    ' || true
+    ' || true)"
+
+  local cpid cmdline
+  for cpid in $candidates; do
+    cmdline="$(ps -p "$cpid" -o args= 2>/dev/null || true)"
+    case "$cmdline" in
+      *"$match_dir"*)
+        echo "$cpid"
+        ;;
+      *)
+        if pid_in_dir "$cpid" "$match_dir"; then
+          echo "$cpid"
+        fi
+        ;;
+    esac
+  done
 }
 
 collect_descendants() {
@@ -312,6 +368,10 @@ print_summary() {
 cmd_start() {
   local preferred_backend_port="$DEFAULT_BACKEND_PORT"
   local preferred_frontend_port="$DEFAULT_FRONTEND_PORT"
+  local frontend_port_explicit=0
+  if [ -n "${FRONTEND_PORT:-}" ]; then
+    frontend_port_explicit=1
+  fi
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -321,6 +381,7 @@ cmd_start() {
         ;;
       --frontend-port)
         preferred_frontend_port="${2:-}"
+        frontend_port_explicit=1
         shift 2
         ;;
       --host)
@@ -369,6 +430,15 @@ cmd_start() {
     backend_port="$(read_tracked_port backend)"
     echo "Backend is already running (PID $backend_pid, port $backend_port)."
   else
+    local untracked_backend
+    untracked_backend="$(find_untracked_pids backend)"
+    if [ -n "$untracked_backend" ]; then
+      echo "Error: An untracked backend process is already running (PID: $untracked_backend)." >&2
+      echo "Running two backends against the same game_state.json can overwrite saved moves." >&2
+      echo "Run './monopoly.sh stop' (or './monopoly.sh restart') first." >&2
+      return 1
+    fi
+
     if ! command -v poetry >/dev/null 2>&1; then
       echo "Error: 'poetry' not found in PATH. Install Poetry (e.g. 'brew install poetry') first." >&2
       return 1
@@ -400,11 +470,30 @@ cmd_start() {
 
   local frontend_pid="$existing_frontend_pid"
   local frontend_port=""
+  local api_url="http://${host_ip}:${backend_port}"
 
   if [ -n "$frontend_pid" ]; then
-    frontend_port="$(read_tracked_port frontend)"
-    echo "Frontend is already running (PID $frontend_pid, port $frontend_port)."
-  else
+    local saved_api_url
+    saved_api_url="$(cat "$RUN_DIR/frontend.api_url" 2>/dev/null || true)"
+    if [ "$saved_api_url" != "$api_url" ]; then
+      if [ "$frontend_port_explicit" -eq 0 ]; then
+        local old_frontend_port
+        old_frontend_port="$(read_tracked_port frontend)"
+        if [ -n "$old_frontend_port" ]; then
+          preferred_frontend_port="$old_frontend_port"
+        fi
+      fi
+      echo "Restarting frontend so VITE_API_URL updates to ${api_url}..."
+      kill_tree "$frontend_pid"
+      rm -f "$RUN_DIR/frontend.pid" "$RUN_DIR/frontend.port" "$RUN_DIR/frontend.api_url"
+      frontend_pid=""
+    else
+      frontend_port="$(read_tracked_port frontend)"
+      echo "Frontend is already running (PID $frontend_pid, port $frontend_port)."
+    fi
+  fi
+
+  if [ -z "$frontend_pid" ]; then
     if ! command -v npm >/dev/null 2>&1; then
       echo "Error: 'npm' not found in PATH. Install Node.js 18+ first." >&2
       if [ "$started_backend_now" -eq 1 ]; then
@@ -420,7 +509,6 @@ cmd_start() {
     fi
 
     frontend_port="$(find_free_port "$preferred_frontend_port" "$backend_port" "Frontend")"
-    local api_url="http://${host_ip}:${backend_port}"
     echo "Starting frontend on 0.0.0.0:${frontend_port} (VITE_API_URL=${api_url})..."
     (
       cd "$FRONTEND_DIR"
@@ -430,10 +518,11 @@ cmd_start() {
     )
     frontend_pid="$(cat "$RUN_DIR/frontend.pid")"
     echo "$frontend_port" > "$RUN_DIR/frontend.port"
+    echo "$api_url" > "$RUN_DIR/frontend.api_url"
 
     if ! wait_for_http "http://127.0.0.1:${frontend_port}" "$frontend_pid" "Frontend" "$LOG_DIR/frontend.log" 25; then
       kill_tree "$frontend_pid"
-      rm -f "$RUN_DIR/frontend.pid" "$RUN_DIR/frontend.port"
+      rm -f "$RUN_DIR/frontend.pid" "$RUN_DIR/frontend.port" "$RUN_DIR/frontend.api_url"
       if [ "$started_backend_now" -eq 1 ]; then
         kill_tree "$backend_pid"
         rm -f "$RUN_DIR/backend.pid" "$RUN_DIR/backend.port"
@@ -456,7 +545,7 @@ stop_service() {
     kill_tree "$pid"
     stopped_any=1
   fi
-  rm -f "$RUN_DIR/${service}.pid" "$RUN_DIR/${service}.port"
+  rm -f "$RUN_DIR/${service}.pid" "$RUN_DIR/${service}.port" "$RUN_DIR/${service}.api_url"
 
   local untracked
   untracked="$(find_untracked_pids "$service" "$pid")"
