@@ -1,12 +1,16 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
+import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
-import { Users, Building2, Train, Zap, ParkingCircle, Banknote, Home, Hotel, RefreshCw, ArrowRightLeft, Plus, CircleDollarSign, Receipt, Settings, MoreHorizontal, ChevronRight, ChevronUp, ChevronDown, Play } from 'lucide-react'
+import { Users, Building2, Train, Zap, ParkingCircle, Banknote, Home, Hotel, RefreshCw, ArrowRightLeft, Plus, CircleDollarSign, Receipt, Settings, MoreHorizontal, ChevronRight, ChevronUp, ChevronDown, Play, LayoutGrid, Map as MapIcon, Bot, User, MapPin, Lock, SlidersHorizontal } from 'lucide-react'
+import { Property, PlayerAutomationConfig, Transaction, GameState } from '@/types/game'
+import { AutomationBar } from '@/components/AutomationBar'
+import { MonopolyBoard } from '@/components/MonopolyBoard'
 
 const DEFAULT_DEV_API_PORT = '8000'
 
@@ -42,47 +46,6 @@ function loadPredefinedAmounts(): number[] {
 
 function savePredefinedAmounts(amounts: number[]) {
   localStorage.setItem('monopoly_predefined_amounts', JSON.stringify(amounts))
-}
-
-interface Property {
-  property_id: string
-  name: string
-  type: 'property' | 'station' | 'utility'
-  color: string
-  purchase_cost: number
-  mortgage_value: number
-  house_cost?: number
-  rent?: Record<string, number>
-  houses?: number
-  has_hotel?: boolean
-  is_mortgaged?: boolean
-}
-
-interface Player {
-  id: number
-  name: string
-  cash: number
-  properties: Property[]
-}
-
-interface Transaction {
-  id: number
-  timestamp: string
-  type: string
-  from_entity: string
-  to_entity: string
-  amount: number
-  description: string
-}
-
-interface GameState {
-  players: Player[]
-  free_parking_pot: number
-  available_properties: Property[]
-  version: string
-  versions: string[]
-  turn_order: number[]
-  current_turn_index: number
 }
 
 const COLOR_MAP: Record<string, string> = {
@@ -200,6 +163,12 @@ function App() {
     const [actionsTargetPlayer, setActionsTargetPlayer] = useState<string>('')
     const [payFineAmount, setPayFineAmount] = useState('')
 
+    const [activeView, setActiveView] = useState<'dashboard' | 'board'>('dashboard')
+    const [countdown, setCountdown] = useState<number | null>(null)
+    const [autoStepBusy, setAutoStepBusy] = useState(false)
+    const [playerAutoDialogId, setPlayerAutoDialogId] = useState<number | null>(null)
+    const stepInFlightRef = useRef(false)
+
     const fetchGameState= useCallback(async () => {
     try {
       const [stateResponse, transactionsResponse] = await Promise.all([
@@ -225,7 +194,7 @@ function App() {
     fetchGameState()
   }, [fetchGameState])
 
-  const handleApiCall = async (endpoint: string, method: string = 'POST', body?: object) => {
+  const handleApiCall = useCallback(async (endpoint: string, method: string = 'POST', body?: object) => {
     setLoading(true)
     try {
       const response = await fetch(`${API_URL}${endpoint}`, {
@@ -246,7 +215,92 @@ function App() {
     } finally {
       setLoading(false)
     }
+  }, [fetchGameState])
+
+  const toggleAutomation = async (enabled: boolean) => {
+    await handleApiCall('/automation/config', 'POST', { enabled })
   }
+
+  const updateTurnDelay = async (turn_delay_seconds: number) => {
+    await handleApiCall('/automation/config', 'POST', { turn_delay_seconds })
+  }
+
+  const stepTurn = useCallback(async (force: boolean = false) => {
+    if (stepInFlightRef.current) return
+    stepInFlightRef.current = true
+    setAutoStepBusy(true)
+    try {
+      await handleApiCall('/automation/step', 'POST', { force })
+    } finally {
+      stepInFlightRef.current = false
+      setAutoStepBusy(false)
+    }
+  }, [handleApiCall])
+
+  const manualRoll = async () => {
+    if (stepInFlightRef.current) return
+    stepInFlightRef.current = true
+    setAutoStepBusy(true)
+    try {
+      await handleApiCall('/automation/roll', 'POST', {})
+    } finally {
+      stepInFlightRef.current = false
+      setAutoStepBusy(false)
+    }
+  }
+
+  const settlePendingPayment = async () => {
+    await handleApiCall('/automation/settle-pending', 'POST')
+  }
+
+  const dismissPendingPayment = async () => {
+    await handleApiCall('/automation/dismiss-pending', 'POST')
+  }
+
+  const updatePlayerAutomation = async (playerId: number, patch: Partial<PlayerAutomationConfig>) => {
+    await handleApiCall(`/players/${playerId}/automation`, 'POST', patch)
+  }
+
+  const quickBuyProperty = async (playerId: number, propertyId: string) => {
+    await handleApiCall('/properties/buy', 'POST', {
+      player_id: playerId,
+      property_id: propertyId,
+    })
+  }
+
+  const automationActive = Boolean(
+    gameState &&
+    gameState.automation.enabled &&
+    !gameState.automation.waiting_for_manual &&
+    !gameState.automation.pending_payment &&
+    gameState.turn_order.length > 0
+  )
+  const turnDelaySeconds = gameState?.automation.turn_delay_seconds ?? 6
+  const lastEventTs = gameState?.automation.last_turn_event?.timestamp ?? ''
+  const currentTurnIdx = gameState?.current_turn_index ?? 0
+
+  useEffect(() => {
+    if (!automationActive) {
+      setCountdown(null)
+      return
+    }
+
+    let remaining = Math.max(1, Math.round(turnDelaySeconds))
+    setCountdown(remaining)
+
+    const intervalId = window.setInterval(() => {
+      remaining -= 1
+      if (remaining <= 0) {
+        window.clearInterval(intervalId)
+        setCountdown(0)
+        void stepTurn(false)
+      } else {
+        setCountdown(remaining)
+      }
+    }, 1000)
+
+    return () => window.clearInterval(intervalId)
+  }, [automationActive, turnDelaySeconds, lastEventTs, currentTurnIdx, stepTurn])
 
   const addPlayer = async () => {
     if (!newPlayerName.trim()) return
@@ -641,6 +695,27 @@ function App() {
             Monopoly Cash Manager
           </h1>
           <div className="flex items-center gap-2 flex-wrap">
+            <div className="inline-flex rounded-md bg-white/15 p-0.5 border border-white/25">
+              <Button
+                size="sm"
+                variant={activeView === 'dashboard' ? 'secondary' : 'ghost'}
+                className={activeView === 'dashboard' ? 'bg-white text-green-900 hover:bg-white' : 'text-white hover:bg-white/20 hover:text-white'}
+                onClick={() => setActiveView('dashboard')}
+              >
+                <LayoutGrid className="h-4 w-4 mr-1" />
+                Dashboard
+              </Button>
+              <Button
+                size="sm"
+                variant={activeView === 'board' ? 'secondary' : 'ghost'}
+                className={activeView === 'board' ? 'bg-white text-green-900 hover:bg-white' : 'text-white hover:bg-white/20 hover:text-white'}
+                onClick={() => setActiveView('board')}
+              >
+                <MapIcon className="h-4 w-4 mr-1" />
+                Board
+              </Button>
+            </div>
+
             <Select
               value={gameState.version}
               onValueChange={setGameVersion}
@@ -757,6 +832,22 @@ function App() {
               </Button>
             </div>
           </div>
+        )}
+
+        {gameState.turn_order.length > 0 && (
+          <AutomationBar
+            gameState={gameState}
+            currentTurnPlayer={getPlayerById(gameState.turn_order[gameState.current_turn_index])}
+            countdown={countdown}
+            busy={loading || autoStepBusy}
+            onToggleAutomation={toggleAutomation}
+            onUpdateDelay={updateTurnDelay}
+            onStepTurn={() => stepTurn(true)}
+            onManualRoll={manualRoll}
+            onSettlePending={settlePendingPayment}
+            onDismissPending={dismissPendingPayment}
+            onQuickBuy={quickBuyProperty}
+          />
         )}
 
         {error && (
@@ -1186,6 +1277,106 @@ function App() {
                   </DialogContent>
                 </Dialog>
 
+                <Dialog
+                  open={playerAutoDialogId !== null}
+                  onOpenChange={open => {
+                    if (!open) setPlayerAutoDialogId(null)
+                  }}
+                >
+                  <DialogContent>
+                    {(() => {
+                      const target = playerAutoDialogId !== null ? getPlayerById(playerAutoDialogId) : undefined
+                      if (!target) return null
+                      const cfg = target.automation
+                      return (
+                        <>
+                          <DialogHeader>
+                            <DialogTitle className="flex items-center gap-2">
+                              <Bot className="h-5 w-5 text-emerald-700" />
+                              Automation Settings — {target.name}
+                            </DialogTitle>
+                          </DialogHeader>
+                          <div className="space-y-4">
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <div className="text-sm font-medium">Automate Turns</div>
+                                <div className="text-xs text-gray-500">Turn off to pause automation on this player&apos;s turn</div>
+                              </div>
+                              <Switch
+                                checked={cfg.enabled}
+                                onCheckedChange={checked => updatePlayerAutomation(target.id, { enabled: checked })}
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <div className="text-sm font-medium">Auto-Buy Unowned Spaces</div>
+                                <div className="text-xs text-gray-500">Buy properties, stations, and utilities when landing on them</div>
+                              </div>
+                              <Switch
+                                checked={cfg.auto_buy}
+                                onCheckedChange={checked => updatePlayerAutomation(target.id, { auto_buy: checked })}
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-between gap-4">
+                              <div>
+                                <div className="text-sm font-medium">Minimum Cash Reserve (£)</div>
+                                <div className="text-xs text-gray-500">Skip auto-buy / auto-build if cash would drop below this</div>
+                              </div>
+                              <Input
+                                type="number"
+                                min={0}
+                                step={50}
+                                className="w-28"
+                                value={cfg.min_cash_reserve}
+                                onChange={e => {
+                                  const val = Math.max(0, parseInt(e.target.value, 10) || 0)
+                                  void updatePlayerAutomation(target.id, { min_cash_reserve: val })
+                                }}
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <div className="text-sm font-medium">Auto-Pay £50 Jail Fine</div>
+                                <div className="text-xs text-gray-500">Use GOOJF card or pay £50 to leave Jail immediately; off rolls for doubles</div>
+                              </div>
+                              <Switch
+                                checked={cfg.auto_pay_jail_fine}
+                                onCheckedChange={checked => updatePlayerAutomation(target.id, { auto_pay_jail_fine: checked })}
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-between">
+                              <div>
+                                <div className="text-sm font-medium">Auto-Build Houses &amp; Hotels</div>
+                                <div className="text-xs text-gray-500">Evenly build on complete unmortgaged colour groups above reserve</div>
+                              </div>
+                              <Switch
+                                checked={cfg.auto_build}
+                                onCheckedChange={checked => updatePlayerAutomation(target.id, { auto_build: checked })}
+                              />
+                            </div>
+                          </div>
+                        </>
+                      )
+                    })()}
+                  </DialogContent>
+                </Dialog>
+
+                {activeView === 'board' ? (
+                  <div className="mb-6">
+                    <MonopolyBoard
+                      gameState={gameState}
+                      currentTurnPlayer={getPlayerById(gameState.turn_order[gameState.current_turn_index])}
+                      busy={loading || autoStepBusy}
+                      onToggleAutomation={toggleAutomation}
+                      onStepTurn={() => stepTurn(true)}
+                      onManualRoll={manualRoll}
+                    />
+                  </div>
+                ) : (
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
                   {gameState.players.map(player => {
                     const { properties: regularProps, stations, utilities } = separatePropertiesByType(player.properties)
@@ -1345,8 +1536,8 @@ function App() {
             return (
               <Card key={player.id} className="bg-white">
                 <CardHeader className="pb-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <CardTitle className="text-xl">{player.name}</CardTitle>
                       {ownedColorGroups.length > 0 && (
                         <div className="flex gap-1">
@@ -1359,6 +1550,34 @@ function App() {
                           ))}
                         </div>
                       )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className={`h-6 px-2 text-xs ${
+                          player.automation.enabled
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                            : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                        }`}
+                        onClick={() => updatePlayerAutomation(player.id, { enabled: !player.automation.enabled })}
+                        title="Toggle Auto / Manual turn automation"
+                      >
+                        {player.automation.enabled ? (
+                          <><Bot className="h-3 w-3 mr-1" /> Auto</>
+                        ) : (
+                          <><User className="h-3 w-3 mr-1" /> Manual</>
+                        )}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 w-6 p-0 text-gray-500 hover:text-gray-900"
+                        onClick={() => setPlayerAutoDialogId(player.id)}
+                        title="Configure player automation rules"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                      </Button>
                     </div>
                     <Button
                       variant="ghost"
@@ -1368,6 +1587,22 @@ function App() {
                     >
                       Remove
                     </Button>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap text-xs text-gray-600 mt-1">
+                    <span className="inline-flex items-center gap-1 bg-slate-100 px-2 py-0.5 rounded">
+                      <MapPin className="h-3 w-3 text-emerald-700" />
+                      #{player.position} {player.space_name}
+                    </span>
+                    {player.in_jail && (
+                      <Badge variant="destructive" className="text-[10px] h-5 px-1.5 gap-0.5">
+                        <Lock className="h-2.5 w-2.5" /> In Jail ({player.jail_turns}/3)
+                      </Badge>
+                    )}
+                    {player.get_out_of_jail_cards > 0 && (
+                      <Badge variant="secondary" className="text-[10px] h-5 px-1.5 bg-amber-100 text-amber-900">
+                        GOOJF ×{player.get_out_of_jail_cards}
+                      </Badge>
+                    )}
                   </div>
                 </CardHeader>
                 <CardContent>
@@ -1459,6 +1694,7 @@ function App() {
             )
           })}
         </div>
+                )}
 
         <Card>
           <CardHeader>
