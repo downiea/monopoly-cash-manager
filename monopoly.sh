@@ -155,7 +155,10 @@ is_service_pid() {
   if [ "$service" = "backend" ]; then
     printf '%s\n' "$cmdline" | grep -Eq '(fastapi[[:space:]]+(dev|run)[[:space:]]+([^[:space:]]*/)?app/main\.py|uvicorn.*app\.main:app)'
   else
-    printf '%s\n' "$cmdline" | grep -Eq '(npm.*run[[:space:]]+dev|/node_modules/\.bin/vite|vite/bin/vite\.js)'
+    if printf '%s\n' "$cmdline" | grep -Eq '(npm.*run[[:space:]]+dev|/node_modules/\.bin/vite|vite/bin/vite\.js)'; then
+      return 0
+    fi
+    printf '%s\n' "$cmdline" | grep -Eq '(^|/)npm([[:space:]]|$)' && pid_in_dir "$pid" "$FRONTEND_DIR"
   fi
 }
 
