@@ -55,4 +55,5 @@ Thumbs.db
 # Logs
 *.log
 logs/
+.monopoly-run/
 game_state.json
