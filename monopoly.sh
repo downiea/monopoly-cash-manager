@@ -368,6 +368,10 @@ print_summary() {
 cmd_start() {
   local preferred_backend_port="$DEFAULT_BACKEND_PORT"
   local preferred_frontend_port="$DEFAULT_FRONTEND_PORT"
+  local frontend_port_explicit=0
+  if [ -n "${FRONTEND_PORT:-}" ]; then
+    frontend_port_explicit=1
+  fi
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -377,6 +381,7 @@ cmd_start() {
         ;;
       --frontend-port)
         preferred_frontend_port="${2:-}"
+        frontend_port_explicit=1
         shift 2
         ;;
       --host)
@@ -471,6 +476,13 @@ cmd_start() {
     local saved_api_url
     saved_api_url="$(cat "$RUN_DIR/frontend.api_url" 2>/dev/null || true)"
     if [ "$saved_api_url" != "$api_url" ]; then
+      if [ "$frontend_port_explicit" -eq 0 ]; then
+        local old_frontend_port
+        old_frontend_port="$(read_tracked_port frontend)"
+        if [ -n "$old_frontend_port" ]; then
+          preferred_frontend_port="$old_frontend_port"
+        fi
+      fi
       echo "Restarting frontend so VITE_API_URL updates to ${api_url}..."
       kill_tree "$frontend_pid"
       rm -f "$RUN_DIR/frontend.pid" "$RUN_DIR/frontend.port" "$RUN_DIR/frontend.api_url"
