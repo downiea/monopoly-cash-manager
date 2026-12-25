@@ -164,10 +164,12 @@ function App() {
     const [payFineAmount, setPayFineAmount] = useState('')
 
     const [activeView, setActiveView] = useState<'dashboard' | 'board'>('dashboard')
-    const [countdown, setCountdown] = useState<number | null>(null)
     const [autoStepBusy, setAutoStepBusy] = useState(false)
     const [playerAutoDialogId, setPlayerAutoDialogId] = useState<number | null>(null)
     const [reserveDraft, setReserveDraft] = useState('')
+    const reserveDirtyRef = useRef(false)
+    const lastSubmittedReserveRef = useRef<number | null>(null)
+    const reserveSaveChainRef = useRef<Promise<void>>(Promise.resolve())
     const stepInFlightRef = useRef(false)
 
     const fetchGameState= useCallback(async () => {
@@ -269,39 +271,44 @@ function App() {
     })
   }
 
-  const automationActive = Boolean(
-    gameState &&
-    gameState.automation.enabled &&
-    !gameState.automation.waiting_for_manual &&
-    !gameState.automation.pending_payment &&
-    gameState.turn_order.length > 0
-  )
-  const turnDelaySeconds = gameState?.automation.turn_delay_seconds ?? 6
-  const lastEventTs = gameState?.automation.last_turn_event?.timestamp ?? ''
-  const currentTurnIdx = gameState?.current_turn_index ?? 0
+  const countdown =
+    gameState?.automation.next_turn_in_seconds !== null &&
+    gameState?.automation.next_turn_in_seconds !== undefined
+      ? Math.ceil(gameState.automation.next_turn_in_seconds)
+      : null
 
+  // Poll server state so all LAN devices stay synchronized with server-owned automation
   useEffect(() => {
-    if (!automationActive) {
-      setCountdown(null)
-      return
-    }
-
-    let remaining = Math.max(1, Math.round(turnDelaySeconds))
-    setCountdown(remaining)
-
+    const pollMs = gameState?.automation.enabled ? 500 : 2000
     const intervalId = window.setInterval(() => {
-      remaining -= 1
-      if (remaining <= 0) {
-        window.clearInterval(intervalId)
-        setCountdown(0)
-        void stepTurn(false)
-      } else {
-        setCountdown(remaining)
-      }
-    }, 1000)
-
+      void fetchGameState()
+    }, pollMs)
     return () => window.clearInterval(intervalId)
-  }, [automationActive, turnDelaySeconds, lastEventTs, currentTurnIdx, stepTurn])
+  }, [fetchGameState, gameState?.automation.enabled])
+
+  // Keep reserve draft synced with server updates when the user hasn't edited it
+  const activeDialogReserve =
+    playerAutoDialogId !== null
+      ? gameState?.players.find(p => p.id === playerAutoDialogId)?.automation.min_cash_reserve
+      : undefined
+  useEffect(() => {
+    if (activeDialogReserve !== undefined && !reserveDirtyRef.current) {
+      setReserveDraft(String(activeDialogReserve))
+      lastSubmittedReserveRef.current = activeDialogReserve
+    }
+  }, [activeDialogReserve, playerAutoDialogId])
+
+  const commitReserve = (playerId: number, rawValue: string) => {
+    if (!reserveDirtyRef.current) return
+    reserveDirtyRef.current = false
+    const parsed = Math.max(0, parseInt(rawValue, 10) || 0)
+    setReserveDraft(String(parsed))
+    if (lastSubmittedReserveRef.current === parsed) return
+    lastSubmittedReserveRef.current = parsed
+    reserveSaveChainRef.current = reserveSaveChainRef.current
+      .then(() => updatePlayerAutomation(playerId, { min_cash_reserve: parsed }))
+      .catch(() => {})
+  }
 
   const addPlayer = async () => {
     if (!newPlayerName.trim()) return
@@ -828,6 +835,8 @@ function App() {
                 variant="outline"
                 className="ml-auto bg-blue-100 hover:bg-blue-200 text-blue-800"
                 onClick={nextTurn}
+                disabled={Boolean(gameState.automation.pending_payment)}
+                title={gameState.automation.pending_payment ? 'Resolve or dismiss pending payment first' : 'Advance to next player'}
               >
                 Next Turn
               </Button>
@@ -1283,13 +1292,7 @@ function App() {
                   onOpenChange={open => {
                     if (!open) {
                       if (playerAutoDialogId !== null) {
-                        const target = getPlayerById(playerAutoDialogId)
-                        if (target) {
-                          const parsed = Math.max(0, parseInt(reserveDraft, 10) || 0)
-                          if (parsed !== target.automation.min_cash_reserve) {
-                            void updatePlayerAutomation(target.id, { min_cash_reserve: parsed })
-                          }
-                        }
+                        commitReserve(playerAutoDialogId, reserveDraft)
                       }
                       setPlayerAutoDialogId(null)
                     }
@@ -1300,13 +1303,6 @@ function App() {
                       const target = playerAutoDialogId !== null ? getPlayerById(playerAutoDialogId) : undefined
                       if (!target) return null
                       const cfg = target.automation
-                      const commitReserve = () => {
-                        const parsed = Math.max(0, parseInt(reserveDraft, 10) || 0)
-                        setReserveDraft(String(parsed))
-                        if (parsed !== cfg.min_cash_reserve) {
-                          void updatePlayerAutomation(target.id, { min_cash_reserve: parsed })
-                        }
-                      }
                       return (
                         <>
                           <DialogHeader>
@@ -1352,11 +1348,14 @@ function App() {
                                 step={50}
                                 className="w-28"
                                 value={reserveDraft}
-                                onChange={e => setReserveDraft(e.target.value)}
-                                onBlur={commitReserve}
+                                onChange={e => {
+                                  reserveDirtyRef.current = true
+                                  setReserveDraft(e.target.value)
+                                }}
+                                onBlur={() => commitReserve(target.id, reserveDraft)}
                                 onKeyDown={e => {
                                   if (e.key === 'Enter') {
-                                    commitReserve()
+                                    commitReserve(target.id, reserveDraft)
                                   }
                                 }}
                               />
@@ -1599,6 +1598,8 @@ function App() {
                         variant="ghost"
                         className="h-6 w-6 p-0 text-gray-500 hover:text-gray-900"
                         onClick={() => {
+                          reserveDirtyRef.current = false
+                          lastSubmittedReserveRef.current = player.automation.min_cash_reserve
                           setReserveDraft(String(player.automation.min_cash_reserve))
                           setPlayerAutoDialogId(player.id)
                         }}
