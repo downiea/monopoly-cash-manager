@@ -6,7 +6,7 @@ import { Badge } from '@/components/ui/badge'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { Users, Building2, Train, Zap, ParkingCircle, Banknote, Home, Hotel, RefreshCw, ArrowRightLeft, Plus, CircleDollarSign, Receipt, Settings, MoreHorizontal, ChevronRight, ChevronUp, ChevronDown, Play, LayoutGrid, Map as MapIcon, Bot, User, MapPin, Lock, SlidersHorizontal } from 'lucide-react'
 import { Property, PlayerAutomationConfig, Transaction, GameState } from '@/types/game'
 import { AutomationBar } from '@/components/AutomationBar'
@@ -167,6 +167,7 @@ function App() {
     const [countdown, setCountdown] = useState<number | null>(null)
     const [autoStepBusy, setAutoStepBusy] = useState(false)
     const [playerAutoDialogId, setPlayerAutoDialogId] = useState<number | null>(null)
+    const [reserveDraft, setReserveDraft] = useState('')
     const stepInFlightRef = useRef(false)
 
     const fetchGameState= useCallback(async () => {
@@ -1280,7 +1281,18 @@ function App() {
                 <Dialog
                   open={playerAutoDialogId !== null}
                   onOpenChange={open => {
-                    if (!open) setPlayerAutoDialogId(null)
+                    if (!open) {
+                      if (playerAutoDialogId !== null) {
+                        const target = getPlayerById(playerAutoDialogId)
+                        if (target) {
+                          const parsed = Math.max(0, parseInt(reserveDraft, 10) || 0)
+                          if (parsed !== target.automation.min_cash_reserve) {
+                            void updatePlayerAutomation(target.id, { min_cash_reserve: parsed })
+                          }
+                        }
+                      }
+                      setPlayerAutoDialogId(null)
+                    }
                   }}
                 >
                   <DialogContent>
@@ -1288,6 +1300,13 @@ function App() {
                       const target = playerAutoDialogId !== null ? getPlayerById(playerAutoDialogId) : undefined
                       if (!target) return null
                       const cfg = target.automation
+                      const commitReserve = () => {
+                        const parsed = Math.max(0, parseInt(reserveDraft, 10) || 0)
+                        setReserveDraft(String(parsed))
+                        if (parsed !== cfg.min_cash_reserve) {
+                          void updatePlayerAutomation(target.id, { min_cash_reserve: parsed })
+                        }
+                      }
                       return (
                         <>
                           <DialogHeader>
@@ -1295,6 +1314,9 @@ function App() {
                               <Bot className="h-5 w-5 text-emerald-700" />
                               Automation Settings — {target.name}
                             </DialogTitle>
+                            <DialogDescription>
+                              Configure per-player turn automation rules. Changes apply immediately mid-game.
+                            </DialogDescription>
                           </DialogHeader>
                           <div className="space-y-4">
                             <div className="flex items-center justify-between">
@@ -1329,10 +1351,13 @@ function App() {
                                 min={0}
                                 step={50}
                                 className="w-28"
-                                value={cfg.min_cash_reserve}
-                                onChange={e => {
-                                  const val = Math.max(0, parseInt(e.target.value, 10) || 0)
-                                  void updatePlayerAutomation(target.id, { min_cash_reserve: val })
+                                value={reserveDraft}
+                                onChange={e => setReserveDraft(e.target.value)}
+                                onBlur={commitReserve}
+                                onKeyDown={e => {
+                                  if (e.key === 'Enter') {
+                                    commitReserve()
+                                  }
                                 }}
                               />
                             </div>
@@ -1573,7 +1598,10 @@ function App() {
                         size="sm"
                         variant="ghost"
                         className="h-6 w-6 p-0 text-gray-500 hover:text-gray-900"
-                        onClick={() => setPlayerAutoDialogId(player.id)}
+                        onClick={() => {
+                          setReserveDraft(String(player.automation.min_cash_reserve))
+                          setPlayerAutoDialogId(player.id)
+                        }}
                         title="Configure player automation rules"
                       >
                         <SlidersHorizontal className="h-3.5 w-3.5" />
