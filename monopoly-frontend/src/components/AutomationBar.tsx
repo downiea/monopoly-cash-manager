@@ -88,6 +88,12 @@ export function AutomationBar({
         Paused: Insufficient Funds
       </Badge>
     )
+  } else if (automation.manual_turn_rolled) {
+    statusBadge = (
+      <Badge className="bg-blue-100 text-blue-900 border border-blue-300 hover:bg-blue-100">
+        {currentTurnPlayer?.name ?? 'Player'} rolled — click Next Turn
+      </Badge>
+    )
   } else if (automation.enabled && automation.waiting_for_manual) {
     statusBadge = (
       <Badge className="bg-amber-100 text-amber-900 border border-amber-300 hover:bg-amber-100">
@@ -148,8 +154,8 @@ export function AutomationBar({
             size="sm"
             variant="outline"
             onClick={onStepTurn}
-            disabled={busy || Boolean(pending)}
-            title="Run one automated turn now"
+            disabled={busy || Boolean(pending) || automation.manual_turn_rolled}
+            title={automation.manual_turn_rolled ? 'Click Next Turn to continue' : 'Run one automated turn now'}
           >
             <SkipForward className="h-3.5 w-3.5 mr-1" />
             Step Turn
@@ -160,8 +166,8 @@ export function AutomationBar({
             variant="outline"
             className="bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border-indigo-200"
             onClick={onManualRoll}
-            disabled={busy || Boolean(pending)}
-            title="Emulate a 2d6 dice roll for the current player"
+            disabled={busy || Boolean(pending) || automation.manual_turn_rolled}
+            title={automation.manual_turn_rolled ? 'Already rolled — click Next Turn to continue' : 'Emulate a 2d6 dice roll for the current player'}
           >
             <Dices className="h-3.5 w-3.5 mr-1" />
             Roll Dice ({currentTurnPlayer?.name ?? ''})

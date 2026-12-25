@@ -347,7 +347,7 @@ export function MonopolyBoard({
                     variant="outline"
                     className="bg-white"
                     onClick={onStepTurn}
-                    disabled={busy || Boolean(gameState.automation.pending_payment)}
+                    disabled={busy || Boolean(gameState.automation.pending_payment) || gameState.automation.manual_turn_rolled}
                   >
                     <SkipForward className="h-3.5 w-3.5 mr-1" />
                     Step
@@ -357,7 +357,7 @@ export function MonopolyBoard({
                     variant="outline"
                     className="bg-white"
                     onClick={onManualRoll}
-                    disabled={busy || Boolean(gameState.automation.pending_payment)}
+                    disabled={busy || Boolean(gameState.automation.pending_payment) || gameState.automation.manual_turn_rolled}
                   >
                     <Dices className="h-3.5 w-3.5 mr-1" />
                     Roll Dice

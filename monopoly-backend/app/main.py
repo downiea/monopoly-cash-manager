@@ -2,13 +2,17 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
+from contextlib import asynccontextmanager
 from pydantic import BaseModel, Field
 from typing import Optional, List
 from enum import Enum
 from datetime import datetime
+import asyncio
+import math
 import os
 import json
 import random
+import time
 
 from app.board_data import (
     BOARD_SPACES,
@@ -20,7 +24,24 @@ from app.board_data import (
 
 SAVE_FILE = os.path.join(os.path.dirname(__file__), "..", "game_state.json")
 
-app = FastAPI()
+CHANCE_GOOJF_IDX = next(i for i, c in enumerate(CHANCE_CARDS) if c["action"] == "get_out_of_jail")
+CC_GOOJF_IDX = next(i for i, c in enumerate(COMMUNITY_CHEST_CARDS) if c["action"] == "get_out_of_jail")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(_automation_scheduler_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(lifespan=lifespan)
 
 # Disable CORS. Do not remove this for full-stack development.
 app.add_middleware(
@@ -340,7 +361,7 @@ COLOR_GROUPS = {
 class PlayerAutomationConfig(BaseModel):
     enabled: bool = True
     auto_buy: bool = True
-    min_cash_reserve: int = 0
+    min_cash_reserve: int = 200
     auto_pay_jail_fine: bool = True
     auto_build: bool = False
 
@@ -354,6 +375,7 @@ class Player(BaseModel):
     in_jail: bool = False
     jail_turns: int = 0
     get_out_of_jail_cards: int = 0
+    held_goojf_decks: list[str] = Field(default_factory=list)
     consecutive_doubles: int = 0
     automation: PlayerAutomationConfig = Field(default_factory=PlayerAutomationConfig)
 
@@ -373,8 +395,9 @@ class Transaction(BaseModel):
     description: str
 
 
-def _new_shuffled_deck(size: int) -> list[int]:
-    deck = list(range(size))
+def _new_shuffled_deck(size: int, exclude: Optional[set[int]] = None) -> list[int]:
+    excluded = exclude or set()
+    deck = [i for i in range(size) if i not in excluded]
     random.shuffle(deck)
     return deck
 
@@ -399,6 +422,7 @@ class GameState:
         self.manual_turn_rolled: bool = False
         self.chance_deck: list[int] = _new_shuffled_deck(len(CHANCE_CARDS))
         self.community_chest_deck: list[int] = _new_shuffled_deck(len(COMMUNITY_CHEST_CARDS))
+        self.next_auto_step_at: Optional[float] = None
 
 def save_game_state():
     data = {
@@ -441,13 +465,27 @@ def load_game_state():
         game_state.turn_order = data.get("turn_order", [])
         game_state.current_turn_index = data.get("current_turn_index", 0)
         game_state.automation_enabled = data.get("automation_enabled", False)
-        game_state.turn_delay_seconds = float(data.get("turn_delay_seconds", 6.0))
+        raw_delay = float(data.get("turn_delay_seconds", 6.0))
+        game_state.turn_delay_seconds = raw_delay if (math.isfinite(raw_delay) and 1 <= raw_delay <= 60) else 6.0
         game_state.automation_pause_reason = data.get("automation_pause_reason", None)
         game_state.pending_payment = data.get("pending_payment", None)
         game_state.last_turn_event = data.get("last_turn_event", None)
         game_state.manual_turn_rolled = data.get("manual_turn_rolled", False)
         game_state.chance_deck = data.get("chance_deck") or _new_shuffled_deck(len(CHANCE_CARDS))
         game_state.community_chest_deck = data.get("community_chest_deck") or _new_shuffled_deck(len(COMMUNITY_CHEST_CARDS))
+        # Backfill held_goojf_decks for legacy count-only saves and remove held GOOJF cards from decks
+        for p in game_state.players.values():
+            while len(p.held_goojf_decks) < p.get_out_of_jail_cards:
+                if "chance" not in p.held_goojf_decks:
+                    p.held_goojf_decks.append("chance")
+                else:
+                    p.held_goojf_decks.append("community_chest")
+            p.get_out_of_jail_cards = len(p.held_goojf_decks)
+            if "chance" in p.held_goojf_decks and CHANCE_GOOJF_IDX in game_state.chance_deck:
+                game_state.chance_deck.remove(CHANCE_GOOJF_IDX)
+            if "community_chest" in p.held_goojf_decks and CC_GOOJF_IDX in game_state.community_chest_deck:
+                game_state.community_chest_deck.remove(CC_GOOJF_IDX)
+        game_state.next_auto_step_at = None
     except (json.JSONDecodeError, KeyError, TypeError):
         pass
 
@@ -626,6 +664,41 @@ def _is_waiting_for_manual() -> bool:
     return not curr_player.automation.enabled
 
 
+def _is_automation_runnable() -> bool:
+    return (
+        game_state.automation_enabled
+        and len(game_state.turn_order) > 0
+        and not _is_waiting_for_manual()
+        and game_state.pending_payment is None
+        and not game_state.manual_turn_rolled
+    )
+
+
+def _sync_automation_schedule(reset: bool = False):
+    if _is_automation_runnable():
+        if reset or game_state.next_auto_step_at is None:
+            game_state.next_auto_step_at = time.monotonic() + game_state.turn_delay_seconds
+    else:
+        game_state.next_auto_step_at = None
+
+
+async def _automation_scheduler_loop():
+    while True:
+        await asyncio.sleep(0.25)
+        if _is_automation_runnable():
+            if game_state.next_auto_step_at is None:
+                game_state.next_auto_step_at = time.monotonic() + game_state.turn_delay_seconds
+            elif time.monotonic() >= game_state.next_auto_step_at:
+                game_state.next_auto_step_at = None
+                try:
+                    execute_turn(manual=False)
+                except HTTPException:
+                    pass
+                _sync_automation_schedule(reset=True)
+        else:
+            game_state.next_auto_step_at = None
+
+
 @app.get("/game/state")
 async def get_game_state():
     players_list = []
@@ -664,6 +737,13 @@ async def get_game_state():
             prop_data["name"] = get_display_name(prop_id)
             available_props.append(prop_data)
     
+    _sync_automation_schedule(reset=False)
+    next_turn_in = (
+        round(max(0.0, game_state.next_auto_step_at - time.monotonic()), 1)
+        if game_state.next_auto_step_at is not None
+        else None
+    )
+
     return {
         "players": players_list,
         "free_parking_pot": game_state.free_parking_pot,
@@ -676,6 +756,7 @@ async def get_game_state():
         "automation": {
             "enabled": game_state.automation_enabled,
             "turn_delay_seconds": game_state.turn_delay_seconds,
+            "next_turn_in_seconds": next_turn_in,
             "pause_reason": game_state.automation_pause_reason,
             "waiting_for_manual": _is_waiting_for_manual(),
             "manual_turn_rolled": game_state.manual_turn_rolled,
@@ -706,6 +787,7 @@ async def create_player(request: CreatePlayerRequest):
     game_state.players[player.id] = player
     game_state.turn_order.append(player.id)
     game_state.next_player_id += 1
+    _sync_automation_schedule(reset=False)
     save_game_state()
     
     return {"player": {"id": player.id, "name": player.name, "cash": player.cash}}
@@ -714,6 +796,10 @@ async def create_player(request: CreatePlayerRequest):
 async def remove_player(player_id: int):
     if player_id not in game_state.players:
         raise HTTPException(status_code=404, detail="Player not found")
+
+    removed_player = game_state.players[player_id]
+    while removed_player.held_goojf_decks:
+        _return_goojf_card(removed_player)
     
     props_to_remove = [prop_id for prop_id, owner_id in game_state.property_owners.items() if owner_id == player_id]
     for prop_id in props_to_remove:
@@ -729,14 +815,33 @@ async def remove_player(player_id: int):
         elif removed_index < game_state.current_turn_index:
             game_state.current_turn_index -= 1
     
-    if game_state.pending_payment and (
-        game_state.pending_payment.get("player_id") == player_id
-        or game_state.pending_payment.get("to_player_id") == player_id
-    ):
-        game_state.pending_payment = None
-        game_state.automation_pause_reason = None
-
     del game_state.players[player_id]
+
+    if game_state.pending_payment:
+        pending = game_state.pending_payment
+        # Prune removed player from any queued obligations
+        if pending.get("queued_payments"):
+            pending["queued_payments"] = [
+                q for q in pending["queued_payments"]
+                if q.get("player_id") != player_id and q.get("to_player_id") != player_id
+            ]
+        # Prune removed player from Chairman recipient list and keep total accurate
+        if pending.get("each_other_player") and pending.get("recipient_ids") is not None:
+            pending["recipient_ids"] = [rid for rid in pending["recipient_ids"] if rid != player_id and rid in game_state.players]
+            per_player = pending.get("per_player_amount") or 0
+            pending["amount"] = per_player * len(pending["recipient_ids"])
+            if pending["amount"] <= 0:
+                game_state.pending_payment = None
+                game_state.automation_pause_reason = None
+        if game_state.pending_payment and (
+            pending.get("player_id") == player_id
+            or pending.get("to_player_id") == player_id
+        ):
+            game_state.pending_payment = None
+            game_state.automation_pause_reason = None
+            _advance_queued_pending_or_finish(pending, [], advance_turn_on_empty=False)
+
+    _sync_automation_schedule(reset=True)
     save_game_state()
     return {"message": "Player removed"}
 
@@ -1320,19 +1425,43 @@ async def cash_out(request: CashOutRequest):
         "player_cash": player.cash
     }
 
+def _is_goojf_held(deck_type: str) -> bool:
+    return any(deck_type in p.held_goojf_decks for p in game_state.players.values())
+
+
+def _return_goojf_card(player: Player):
+    if not player.held_goojf_decks:
+        player.get_out_of_jail_cards = 0
+        return
+    deck_type = player.held_goojf_decks.pop(0)
+    player.get_out_of_jail_cards = len(player.held_goojf_decks)
+    if deck_type == "chance":
+        if CHANCE_GOOJF_IDX not in game_state.chance_deck:
+            game_state.chance_deck.append(CHANCE_GOOJF_IDX)
+    else:
+        if CC_GOOJF_IDX not in game_state.community_chest_deck:
+            game_state.community_chest_deck.append(CC_GOOJF_IDX)
+
+
 def _draw_card(deck_type: str) -> dict:
     if deck_type == "chance":
         if not game_state.chance_deck:
-            game_state.chance_deck = _new_shuffled_deck(len(CHANCE_CARDS))
+            exclude = {CHANCE_GOOJF_IDX} if _is_goojf_held("chance") else None
+            game_state.chance_deck = _new_shuffled_deck(len(CHANCE_CARDS), exclude=exclude)
         idx = game_state.chance_deck.pop(0)
-        game_state.chance_deck.append(idx)
-        return CHANCE_CARDS[idx]
+        card = CHANCE_CARDS[idx]
+        if card["action"] != "get_out_of_jail":
+            game_state.chance_deck.append(idx)
+        return card
     else:
         if not game_state.community_chest_deck:
-            game_state.community_chest_deck = _new_shuffled_deck(len(COMMUNITY_CHEST_CARDS))
+            exclude = {CC_GOOJF_IDX} if _is_goojf_held("community_chest") else None
+            game_state.community_chest_deck = _new_shuffled_deck(len(COMMUNITY_CHEST_CARDS), exclude=exclude)
         idx = game_state.community_chest_deck.pop(0)
-        game_state.community_chest_deck.append(idx)
-        return COMMUNITY_CHEST_CARDS[idx]
+        card = COMMUNITY_CHEST_CARDS[idx]
+        if card["action"] != "get_out_of_jail":
+            game_state.community_chest_deck.append(idx)
+        return card
 
 
 def _send_to_jail(player: Player, events: list[str], reason: str):
@@ -1352,8 +1481,22 @@ def _attempt_payment(
     to_free_parking: bool = False,
     each_other_player: bool = False,
     per_player_amount: Optional[int] = None,
+    recipient_ids: Optional[list[int]] = None,
     advance_turn_after: bool = True,
+    is_automated: bool = True,
 ) -> bool:
+    other_players: list[Player] = []
+    if each_other_player and per_player_amount is not None:
+        if recipient_ids is not None:
+            other_players = [
+                game_state.players[rid]
+                for rid in recipient_ids
+                if rid in game_state.players and rid != player.id
+            ]
+        else:
+            other_players = [p for p in game_state.players.values() if p.id != player.id]
+        amount = per_player_amount * len(other_players)
+
     if amount <= 0:
         return True
 
@@ -1366,9 +1509,11 @@ def _attempt_payment(
             "to_free_parking": to_free_parking,
             "each_other_player": each_other_player,
             "per_player_amount": per_player_amount,
+            "recipient_ids": [p.id for p in other_players] if each_other_player else None,
             "amount": amount,
             "description": description,
             "advance_turn_after": advance_turn_after,
+            "is_automated": is_automated,
         }
         game_state.automation_enabled = False
         game_state.automation_pause_reason = (
@@ -1380,7 +1525,6 @@ def _attempt_payment(
         return False
 
     if each_other_player and per_player_amount is not None:
-        other_players = [p for p in game_state.players.values() if p.id != player.id]
         player.cash -= amount
         for other in other_players:
             other.cash += per_player_amount
@@ -1397,7 +1541,7 @@ def _attempt_payment(
         player.cash -= amount
         owner.cash += amount
         add_transaction("rent", player.name, owner.name, amount, description)
-        events.append(f"{player.name} paid £{amount} rent to {owner.name}")
+        events.append(f"{player.name} paid £{amount} to {owner.name} ({description})")
     elif to_free_parking:
         player.cash -= amount
         game_state.free_parking_pot += amount
@@ -1450,6 +1594,7 @@ def _resolve_space(
             events,
             to_free_parking=True,
             advance_turn_after=advance_turn_after,
+            is_automated=is_automated,
         )
     elif space_type in ("chance", "community_chest"):
         card = _draw_card(space_type)
@@ -1476,6 +1621,7 @@ def _resolve_space(
                 events,
                 to_free_parking=True,
                 advance_turn_after=advance_turn_after,
+                is_automated=is_automated,
             )
         elif action == "repairs":
             houses = 0
@@ -1497,21 +1643,52 @@ def _resolve_space(
                     events,
                     to_free_parking=True,
                     advance_turn_after=advance_turn_after,
+                    is_automated=is_automated,
                 )
             else:
                 events.append("No buildings owned — £0 repairs")
         elif action == "collect_from_all":
             amt = card["amount"]
             total_received = 0
+            unpaid_obligations: list[dict] = []
             for other in game_state.players.values():
                 if other.id != player.id:
-                    paid = min(other.cash, amt)
-                    if paid > 0:
-                        other.cash -= paid
-                        player.cash += paid
-                        total_received += paid
-                        add_transaction("card", other.name, player.name, paid, f"{deck_label}: {card_text}")
-            events.append(f"{player.name} collected £{total_received} total from other players")
+                    if other.cash >= amt:
+                        other.cash -= amt
+                        player.cash += amt
+                        total_received += amt
+                        add_transaction("card", other.name, player.name, amt, f"{deck_label}: {card_text}")
+                    else:
+                        unpaid_obligations.append({
+                            "player_id": other.id,
+                            "player_name": other.name,
+                            "to_player_id": player.id,
+                            "to_player_name": player.name,
+                            "to_free_parking": False,
+                            "each_other_player": False,
+                            "per_player_amount": None,
+                            "recipient_ids": None,
+                            "amount": amt,
+                            "description": f"{deck_label}: {card_text}",
+                            "advance_turn_after": advance_turn_after,
+                            "is_automated": is_automated,
+                            "resume_player_id": player.id,
+                        })
+            if total_received > 0:
+                events.append(f"{player.name} collected £{total_received} from other players")
+            if unpaid_obligations:
+                first_pending = unpaid_obligations.pop(0)
+                if unpaid_obligations:
+                    first_pending["queued_payments"] = unpaid_obligations
+                game_state.pending_payment = first_pending
+                game_state.automation_enabled = False
+                debtor = game_state.players[first_pending["player_id"]]
+                game_state.automation_pause_reason = (
+                    f"Insufficient funds: {debtor.name} owes £{amt} to {player.name} ({deck_label}: {card_text}) but has £{debtor.cash}"
+                )
+                events.append(
+                    f"PAUSED: {debtor.name} cannot cover £{amt} to {player.name} ({deck_label}: {card_text})"
+                )
         elif action == "pay_each_player":
             amt = card["amount"]
             others = [p for p in game_state.players.values() if p.id != player.id]
@@ -1524,10 +1701,13 @@ def _resolve_space(
                     events,
                     each_other_player=True,
                     per_player_amount=amt,
+                    recipient_ids=[p.id for p in others],
                     advance_turn_after=advance_turn_after,
+                    is_automated=is_automated,
                 )
         elif action == "get_out_of_jail":
-            player.get_out_of_jail_cards += 1
+            player.held_goojf_decks.append(space_type)
+            player.get_out_of_jail_cards = len(player.held_goojf_decks)
             events.append(f"{player.name} kept Get Out of Jail Free card (total: {player.get_out_of_jail_cards})")
         elif action == "go_to_jail":
             _send_to_jail(player, events, deck_label)
@@ -1589,6 +1769,7 @@ def _resolve_space(
                         events,
                         to_player_id=owner_id,
                         advance_turn_after=advance_turn_after,
+                        is_automated=is_automated,
                     )
 
 
@@ -1663,6 +1844,11 @@ def execute_turn(
         raise HTTPException(status_code=400, detail="No players in game")
     if game_state.pending_payment is not None:
         raise HTTPException(status_code=400, detail="Resolve pending payment before continuing")
+    if game_state.manual_turn_rolled:
+        raise HTTPException(
+            status_code=400,
+            detail="Current player has already rolled this turn. Click Next Turn to continue.",
+        )
 
     player_id = game_state.turn_order[game_state.current_turn_index]
     player = game_state.players[player_id]
@@ -1699,12 +1885,12 @@ def execute_turn(
     # Handle Jail
     if player.in_jail:
         if player.get_out_of_jail_cards > 0 and (manual or player.automation.auto_pay_jail_fine):
-            player.get_out_of_jail_cards -= 1
+            _return_goojf_card(player)
             player.in_jail = False
             player.jail_turns = 0
             events.append(f"{player.name} used Get Out of Jail Free card")
         elif is_automated and player.automation.auto_pay_jail_fine and player.cash >= 50:
-            _attempt_payment(player, 50, "Jail fine", events, to_free_parking=True, advance_turn_after=False)
+            _attempt_payment(player, 50, "Jail fine", events, to_free_parking=True, advance_turn_after=False, is_automated=is_automated)
             player.in_jail = False
             player.jail_turns = 0
         else:
@@ -1723,9 +1909,17 @@ def execute_turn(
                         events,
                         to_free_parking=True,
                         advance_turn_after=True,
+                        is_automated=is_automated,
                     )
                     if not paid:
+                        if game_state.pending_payment is not None:
+                            game_state.pending_payment["jail_release_roll"] = {
+                                "die1": die1,
+                                "die2": die2,
+                                "manual": manual,
+                            }
                         game_state.last_turn_event = turn_event
+                        _sync_automation_schedule(reset=True)
                         save_game_state()
                         return turn_event
                     player.in_jail = False
@@ -1738,6 +1932,7 @@ def execute_turn(
                     else:
                         game_state.manual_turn_rolled = True
                     game_state.last_turn_event = turn_event
+                    _sync_automation_schedule(reset=True)
                     save_game_state()
                     return turn_event
 
@@ -1753,6 +1948,7 @@ def execute_turn(
             else:
                 game_state.manual_turn_rolled = True
             game_state.last_turn_event = turn_event
+            _sync_automation_schedule(reset=True)
             save_game_state()
             return turn_event
     else:
@@ -1801,15 +1997,58 @@ def execute_turn(
                 game_state.manual_turn_rolled = True
 
     game_state.last_turn_event = turn_event
+    _sync_automation_schedule(reset=True)
     save_game_state()
     return turn_event
+
+
+def _advance_queued_pending_or_finish(
+    completed_pending: dict,
+    events: list[str],
+    advance_turn_on_empty: bool = True,
+):
+    queued = list(completed_pending.get("queued_payments") or [])
+    while queued:
+        next_ob = queued.pop(0)
+        debtor = game_state.players.get(next_ob["player_id"])
+        creditor_id = next_ob.get("to_player_id")
+        if debtor is None or (creditor_id is not None and creditor_id not in game_state.players):
+            continue
+        if queued:
+            next_ob["queued_payments"] = queued
+        game_state.pending_payment = next_ob
+        game_state.automation_enabled = False
+        game_state.automation_pause_reason = (
+            f"Insufficient funds: {debtor.name} owes £{next_ob['amount']} ({next_ob['description']}) but has £{debtor.cash}"
+        )
+        return
+
+    if not advance_turn_on_empty:
+        return
+
+    is_automated = completed_pending.get("is_automated", True)
+    resume_player_id = completed_pending.get("resume_player_id")
+    if resume_player_id is not None and is_automated and resume_player_id in game_state.players:
+        _perform_auto_build(game_state.players[resume_player_id], events)
+
+    if completed_pending.get("advance_turn_after", True):
+        if is_automated:
+            _advance_turn_index()
+        else:
+            game_state.manual_turn_rolled = True
+    else:
+        game_state.manual_turn_rolled = False
 
 
 @app.post("/automation/config")
 async def update_automation_config(request: AutomationConfigRequest):
     if request.turn_delay_seconds is not None:
-        if request.turn_delay_seconds < 1 or request.turn_delay_seconds > 60:
-            raise HTTPException(status_code=400, detail="Turn delay must be between 1 and 60 seconds")
+        if (
+            not math.isfinite(request.turn_delay_seconds)
+            or request.turn_delay_seconds < 1
+            or request.turn_delay_seconds > 60
+        ):
+            raise HTTPException(status_code=400, detail="Turn delay must be a finite number between 1 and 60 seconds")
         game_state.turn_delay_seconds = round(float(request.turn_delay_seconds), 1)
 
     if request.enabled is not None:
@@ -1822,6 +2061,7 @@ async def update_automation_config(request: AutomationConfigRequest):
         if request.enabled:
             game_state.automation_pause_reason = None
 
+    _sync_automation_schedule(reset=True)
     save_game_state()
     return {
         "enabled": game_state.automation_enabled,
@@ -1848,6 +2088,7 @@ async def update_player_automation(player_id: int, request: PlayerAutomationRequ
         cfg.auto_pay_jail_fine = request.auto_pay_jail_fine
     if request.auto_build is not None:
         cfg.auto_build = request.auto_build
+    _sync_automation_schedule(reset=False)
     save_game_state()
     return {"player_id": player.id, "automation": cfg.model_dump()}
 
@@ -1859,6 +2100,11 @@ async def automation_step(request: Optional[AutomationStepRequest] = None):
         raise HTTPException(status_code=400, detail="Add players before running automation")
     if game_state.pending_payment is not None:
         raise HTTPException(status_code=400, detail="Resolve pending payment before continuing")
+    if game_state.manual_turn_rolled:
+        raise HTTPException(
+            status_code=400,
+            detail="Current player has already rolled this turn. Click Next Turn to continue.",
+        )
 
     curr_id = game_state.turn_order[game_state.current_turn_index]
     curr_player = game_state.players[curr_id]
@@ -1892,10 +2138,21 @@ async def settle_pending_payment():
     if not player:
         game_state.pending_payment = None
         game_state.automation_pause_reason = None
+        _advance_queued_pending_or_finish(pending, [], advance_turn_on_empty=False)
+        _sync_automation_schedule(reset=True)
         save_game_state()
         return {"message": "Player no longer in game; pending payment cleared"}
 
+    recipient_ids = pending.get("recipient_ids")
     amount = pending["amount"]
+    if pending.get("each_other_player") and pending.get("per_player_amount") is not None:
+        if recipient_ids is not None:
+            active_recipients = [rid for rid in recipient_ids if rid in game_state.players and rid != player.id]
+        else:
+            active_recipients = [pid for pid in game_state.players if pid != player.id]
+        recipient_ids = active_recipients
+        amount = pending["per_player_amount"] * len(active_recipients)
+
     if player.cash < amount:
         raise HTTPException(
             status_code=400,
@@ -1914,25 +2171,83 @@ async def settle_pending_payment():
         to_free_parking=pending.get("to_free_parking", False),
         each_other_player=pending.get("each_other_player", False),
         per_player_amount=pending.get("per_player_amount"),
+        recipient_ids=recipient_ids,
         advance_turn_after=pending.get("advance_turn_after", True),
+        is_automated=pending.get("is_automated", True),
     )
 
-    if pending.get("advance_turn_after", True):
-        _advance_turn_index()
+    jail_roll = pending.get("jail_release_roll")
+    if jail_roll:
+        die1 = jail_roll["die1"]
+        die2 = jail_roll["die2"]
+        dice_total = die1 + die2
+        manual = bool(jail_roll.get("manual", False))
+        is_automated = not manual
 
+        player.in_jail = False
+        player.jail_turns = 0
+        player.consecutive_doubles = 0
+
+        old_pos = player.position
+        new_pos = (old_pos + dice_total) % 40
+        if new_pos < old_pos:
+            player.cash += 200
+            add_transaction("go", "Bank", player.name, 200, "Passed Go (£200)")
+            events.append(f"{player.name} passed Go and collected £200")
+        player.position = new_pos
+
+        turn_event: dict = {
+            "timestamp": datetime.now().isoformat(),
+            "player_id": player.id,
+            "player_name": player.name,
+            "manual": manual,
+            "die1": die1,
+            "die2": die2,
+            "total": dice_total,
+            "is_double": False,
+            "start_position": old_pos,
+            "landed_space_index": new_pos,
+            "landed_space_name": get_space_name(new_pos, get_display_name),
+            "card_drawn": None,
+            "can_buy_property": None,
+            "extra_turn": False,
+            "events": events,
+        }
+        events.append(f"{player.name} left Jail and moved {dice_total} -> {turn_event['landed_space_name']}")
+        _resolve_space(
+            player,
+            dice_total,
+            is_automated,
+            events,
+            turn_event,
+            advance_turn_after=True,
+        )
+        if is_automated and game_state.pending_payment is None:
+            _perform_auto_build(player, events)
+        if game_state.pending_payment is None:
+            if is_automated:
+                _advance_turn_index()
+            else:
+                game_state.manual_turn_rolled = True
+        game_state.last_turn_event = turn_event
+    else:
+        _advance_queued_pending_or_finish(pending, events, advance_turn_on_empty=True)
+
+    _sync_automation_schedule(reset=True)
     save_game_state()
     return {"message": "Pending payment settled", "events": events}
 
 
 @app.post("/automation/dismiss-pending")
 async def dismiss_pending_payment():
-    if not game_state.pending_payment:
+    pending = game_state.pending_payment
+    if not pending:
         raise HTTPException(status_code=400, detail="No pending payment to dismiss")
-    advance = game_state.pending_payment.get("advance_turn_after", True)
+    events: list[str] = []
     game_state.pending_payment = None
     game_state.automation_pause_reason = None
-    if advance:
-        _advance_turn_index()
+    _advance_queued_pending_or_finish(pending, events, advance_turn_on_empty=True)
+    _sync_automation_schedule(reset=True)
     save_game_state()
     return {"message": "Pending payment dismissed"}
 
@@ -1941,7 +2256,13 @@ async def dismiss_pending_payment():
 async def next_turn():
     if len(game_state.turn_order) == 0:
         raise HTTPException(status_code=400, detail="No players in turn order")
+    if game_state.pending_payment is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Resolve or dismiss the pending payment before advancing the turn",
+        )
     _advance_turn_index()
+    _sync_automation_schedule(reset=True)
     save_game_state()
     current_player_id = game_state.turn_order[game_state.current_turn_index]
     return {
@@ -1983,6 +2304,7 @@ async def reset_game():
     game_state.manual_turn_rolled = False
     game_state.chance_deck = _new_shuffled_deck(len(CHANCE_CARDS))
     game_state.community_chest_deck = _new_shuffled_deck(len(COMMUNITY_CHEST_CARDS))
+    game_state.next_auto_step_at = None
     save_game_state()
     return {"message": "Game reset"}
 

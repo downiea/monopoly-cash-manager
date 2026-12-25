@@ -106,6 +106,7 @@ export interface TurnEvent {
 export interface AutomationState {
   enabled: boolean
   turn_delay_seconds: number
+  next_turn_in_seconds: number | null
   pause_reason: string | null
   waiting_for_manual: boolean
   manual_turn_rolled: boolean
