@@ -153,7 +153,7 @@ is_service_pid() {
     return 1
   fi
   if [ "$service" = "backend" ]; then
-    printf '%s\n' "$cmdline" | grep -Eq '(fastapi[[:space:]]+(dev|run)[[:space:]]+app/main\.py|uvicorn.*app\.main:app)'
+    printf '%s\n' "$cmdline" | grep -Eq '(fastapi[[:space:]]+(dev|run)[[:space:]]+([^[:space:]]*/)?app/main\.py|uvicorn.*app\.main:app)'
   else
     printf '%s\n' "$cmdline" | grep -Eq '(npm.*run[[:space:]]+dev|/node_modules/\.bin/vite|vite/bin/vite\.js)'
   fi
@@ -225,16 +225,16 @@ find_untracked_pids() {
       {
         pid = $1
         if (index(ign, " " pid " ") > 0) next
-        exe = $2
-        sub(/^.*\//, "", exe)
+        line = $0
+        sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", line)
         if (svc == "backend") {
-          if (exe ~ /^(python[0-9.]*|poetry|fastapi|uvicorn)$/ &&
-              $0 ~ /(fastapi[[:space:]]+(dev|run)[[:space:]]+app\/main\.py|uvicorn.*app\.main:app)/) {
+          if (line ~ /^(.*\/)?(python[0-9.]*|poetry|fastapi|uvicorn)[[:space:]]/ &&
+              line ~ /(fastapi[[:space:]]+(dev|run)[[:space:]]+([^[:space:]]*\/)?app\/main\.py|uvicorn.*app\.main:app)/) {
             print pid
           }
         } else {
-          if (exe ~ /^(node|npm|vite)$/ &&
-              $0 ~ /(\/node_modules\/\.bin\/vite|vite\/bin\/vite\.js|npm.*run[[:space:]]+dev)/) {
+          if (line ~ /^(.*\/)?(node|npm|vite)[[:space:]]/ &&
+              line ~ /(\/node_modules\/\.bin\/vite|vite\/bin\/vite\.js|npm.*run[[:space:]]+dev)/) {
             print pid
           }
         }
