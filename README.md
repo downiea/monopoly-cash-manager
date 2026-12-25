@@ -23,6 +23,20 @@ A comprehensive cash manager for the Monopoly board game with a React frontend a
 
 ## Running Locally
 
+### Quick Start (macOS / Linux)
+
+Use the helper script to automatically detect your LAN IP, pick free ports if `8000` or `5173` are in use, and manage both processes:
+
+```bash
+./monopoly.sh start    # Start backend and frontend (prints Local + Network URLs)
+./monopoly.sh status   # Check running PIDs, ports, and URLs
+./monopoly.sh logs     # Tail backend and frontend logs
+./monopoly.sh stop     # Stop both processes
+./monopoly.sh restart  # Restart both processes
+```
+
+Optional flags for `start` / `restart`: `--backend-port PORT`, `--frontend-port PORT`, `--host IP`.
+
 ### Backend
 
 1. Navigate to the backend directory:
