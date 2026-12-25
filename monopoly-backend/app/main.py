@@ -2,12 +2,21 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List
 from enum import Enum
 from datetime import datetime
 import os
 import json
+import random
+
+from app.board_data import (
+    BOARD_SPACES,
+    CHANCE_CARDS,
+    COMMUNITY_CHEST_CARDS,
+    format_card_text,
+    get_space_name,
+)
 
 SAVE_FILE = os.path.join(os.path.dirname(__file__), "..", "game_state.json")
 
@@ -328,11 +337,25 @@ COLOR_GROUPS = {
     PropertyColor.DARK_BLUE: ["park_lane", "mayfair"],
 }
 
+class PlayerAutomationConfig(BaseModel):
+    enabled: bool = True
+    auto_buy: bool = True
+    min_cash_reserve: int = 0
+    auto_pay_jail_fine: bool = True
+    auto_build: bool = False
+
+
 class Player(BaseModel):
     id: int
     name: str
     cash: int = 1500
     properties: dict = {}
+    position: int = 0
+    in_jail: bool = False
+    jail_turns: int = 0
+    get_out_of_jail_cards: int = 0
+    consecutive_doubles: int = 0
+    automation: PlayerAutomationConfig = Field(default_factory=PlayerAutomationConfig)
 
 class OwnedProperty(BaseModel):
     property_id: str
@@ -349,6 +372,13 @@ class Transaction(BaseModel):
     amount: int
     description: str
 
+
+def _new_shuffled_deck(size: int) -> list[int]:
+    deck = list(range(size))
+    random.shuffle(deck)
+    return deck
+
+
 class GameState:
     def __init__(self):
         self.players: dict[int, Player] = {}
@@ -361,6 +391,14 @@ class GameState:
         self.next_transaction_id: int = 1
         self.turn_order: list[int] = []
         self.current_turn_index: int = 0
+        self.automation_enabled: bool = False
+        self.turn_delay_seconds: float = 6.0
+        self.automation_pause_reason: Optional[str] = None
+        self.pending_payment: Optional[dict] = None
+        self.last_turn_event: Optional[dict] = None
+        self.manual_turn_rolled: bool = False
+        self.chance_deck: list[int] = _new_shuffled_deck(len(CHANCE_CARDS))
+        self.community_chest_deck: list[int] = _new_shuffled_deck(len(COMMUNITY_CHEST_CARDS))
 
 def save_game_state():
     data = {
@@ -374,6 +412,14 @@ def save_game_state():
         "next_transaction_id": game_state.next_transaction_id,
         "turn_order": game_state.turn_order,
         "current_turn_index": game_state.current_turn_index,
+        "automation_enabled": game_state.automation_enabled,
+        "turn_delay_seconds": game_state.turn_delay_seconds,
+        "automation_pause_reason": game_state.automation_pause_reason,
+        "pending_payment": game_state.pending_payment,
+        "last_turn_event": game_state.last_turn_event,
+        "manual_turn_rolled": game_state.manual_turn_rolled,
+        "chance_deck": game_state.chance_deck,
+        "community_chest_deck": game_state.community_chest_deck,
     }
     with open(SAVE_FILE, "w") as f:
         json.dump(data, f, indent=2)
@@ -394,6 +440,14 @@ def load_game_state():
         game_state.next_transaction_id = data.get("next_transaction_id", 1)
         game_state.turn_order = data.get("turn_order", [])
         game_state.current_turn_index = data.get("current_turn_index", 0)
+        game_state.automation_enabled = data.get("automation_enabled", False)
+        game_state.turn_delay_seconds = float(data.get("turn_delay_seconds", 6.0))
+        game_state.automation_pause_reason = data.get("automation_pause_reason", None)
+        game_state.pending_payment = data.get("pending_payment", None)
+        game_state.last_turn_event = data.get("last_turn_event", None)
+        game_state.manual_turn_rolled = data.get("manual_turn_rolled", False)
+        game_state.chance_deck = data.get("chance_deck") or _new_shuffled_deck(len(CHANCE_CARDS))
+        game_state.community_chest_deck = data.get("community_chest_deck") or _new_shuffled_deck(len(COMMUNITY_CHEST_CARDS))
     except (json.JSONDecodeError, KeyError, TypeError):
         pass
 
@@ -491,6 +545,26 @@ class CashOutRequest(BaseModel):
 class ReorderPlayersRequest(BaseModel):
     turn_order: List[int]
 
+class AutomationConfigRequest(BaseModel):
+    enabled: Optional[bool] = None
+    turn_delay_seconds: Optional[float] = None
+
+class PlayerAutomationRequest(BaseModel):
+    enabled: Optional[bool] = None
+    auto_buy: Optional[bool] = None
+    min_cash_reserve: Optional[int] = None
+    auto_pay_jail_fine: Optional[bool] = None
+    auto_build: Optional[bool] = None
+
+class AutomationStepRequest(BaseModel):
+    force: bool = False
+    die1: Optional[int] = None
+    die2: Optional[int] = None
+
+class ManualRollRequest(BaseModel):
+    die1: Optional[int] = None
+    die2: Optional[int] = None
+
 @app.get("/healthz")
 async def healthz():
     return {"status": "ok"}
@@ -508,6 +582,49 @@ async def set_game_version(request: SetVersionRequest):
     game_state.version = request.version
     save_game_state()
     return {"message": f"Game version set to {request.version}", "version": request.version}
+
+def build_board_payload():
+    spaces = []
+    for space in BOARD_SPACES:
+        item = {
+            "index": space["index"],
+            "type": space["type"],
+            "name": get_space_name(space["index"], get_display_name),
+        }
+        if space["type"] == "tax":
+            item["amount"] = space["amount"]
+        elif space["type"] == "property":
+            prop_id = space["property_id"]
+            prop_data = PROPERTIES_DATA[prop_id]
+            owner_id = game_state.property_owners.get(prop_id)
+            owned = game_state.owned_properties.get(prop_id)
+            item.update({
+                "property_id": prop_id,
+                "property_type": prop_data["type"].value if isinstance(prop_data["type"], Enum) else prop_data["type"],
+                "color": prop_data["color"].value if isinstance(prop_data["color"], Enum) else prop_data["color"],
+                "purchase_cost": prop_data["purchase_cost"],
+                "mortgage_value": prop_data["mortgage_value"],
+                "house_cost": prop_data.get("house_cost"),
+                "rent": prop_data.get("rent"),
+                "owner_id": owner_id,
+                "owner_name": get_player_name(owner_id) if owner_id is not None else None,
+                "houses": owned.houses if owned else 0,
+                "has_hotel": owned.has_hotel if owned else False,
+                "is_mortgaged": owned.is_mortgaged if owned else False,
+            })
+        spaces.append(item)
+    return spaces
+
+
+def _is_waiting_for_manual() -> bool:
+    if not game_state.turn_order:
+        return False
+    curr_id = game_state.turn_order[game_state.current_turn_index]
+    curr_player = game_state.players.get(curr_id)
+    if not curr_player:
+        return False
+    return not curr_player.automation.enabled
+
 
 @app.get("/game/state")
 async def get_game_state():
@@ -529,7 +646,14 @@ async def get_game_state():
             "id": player.id,
             "name": player.name,
             "cash": player.cash,
-            "properties": player_properties
+            "properties": player_properties,
+            "position": player.position,
+            "space_name": get_space_name(player.position, get_display_name),
+            "in_jail": player.in_jail,
+            "jail_turns": player.jail_turns,
+            "get_out_of_jail_cards": player.get_out_of_jail_cards,
+            "consecutive_doubles": player.consecutive_doubles,
+            "automation": player.automation.model_dump(),
         })
     
     available_props = []
@@ -547,7 +671,17 @@ async def get_game_state():
         "version": game_state.version,
         "versions": GAME_VERSIONS,
         "turn_order": game_state.turn_order,
-        "current_turn_index": game_state.current_turn_index
+        "current_turn_index": game_state.current_turn_index,
+        "board": build_board_payload(),
+        "automation": {
+            "enabled": game_state.automation_enabled,
+            "turn_delay_seconds": game_state.turn_delay_seconds,
+            "pause_reason": game_state.automation_pause_reason,
+            "waiting_for_manual": _is_waiting_for_manual(),
+            "manual_turn_rolled": game_state.manual_turn_rolled,
+            "pending_payment": game_state.pending_payment,
+            "last_turn_event": game_state.last_turn_event,
+        },
     }
 
 @app.get("/properties")
@@ -595,6 +729,13 @@ async def remove_player(player_id: int):
         elif removed_index < game_state.current_turn_index:
             game_state.current_turn_index -= 1
     
+    if game_state.pending_payment and (
+        game_state.pending_payment.get("player_id") == player_id
+        or game_state.pending_payment.get("to_player_id") == player_id
+    ):
+        game_state.pending_payment = None
+        game_state.automation_pause_reason = None
+
     del game_state.players[player_id]
     save_game_state()
     return {"message": "Player removed"}
@@ -1179,11 +1320,628 @@ async def cash_out(request: CashOutRequest):
         "player_cash": player.cash
     }
 
+def _draw_card(deck_type: str) -> dict:
+    if deck_type == "chance":
+        if not game_state.chance_deck:
+            game_state.chance_deck = _new_shuffled_deck(len(CHANCE_CARDS))
+        idx = game_state.chance_deck.pop(0)
+        game_state.chance_deck.append(idx)
+        return CHANCE_CARDS[idx]
+    else:
+        if not game_state.community_chest_deck:
+            game_state.community_chest_deck = _new_shuffled_deck(len(COMMUNITY_CHEST_CARDS))
+        idx = game_state.community_chest_deck.pop(0)
+        game_state.community_chest_deck.append(idx)
+        return COMMUNITY_CHEST_CARDS[idx]
+
+
+def _send_to_jail(player: Player, events: list[str], reason: str):
+    player.position = 10
+    player.in_jail = True
+    player.jail_turns = 0
+    player.consecutive_doubles = 0
+    events.append(f"{player.name} sent to Jail ({reason})")
+
+
+def _attempt_payment(
+    player: Player,
+    amount: int,
+    description: str,
+    events: list[str],
+    to_player_id: Optional[int] = None,
+    to_free_parking: bool = False,
+    each_other_player: bool = False,
+    per_player_amount: Optional[int] = None,
+    advance_turn_after: bool = True,
+) -> bool:
+    if amount <= 0:
+        return True
+
+    if player.cash < amount:
+        game_state.pending_payment = {
+            "player_id": player.id,
+            "player_name": player.name,
+            "to_player_id": to_player_id,
+            "to_player_name": get_player_name(to_player_id) if to_player_id is not None else ("Free Parking" if to_free_parking else "Bank"),
+            "to_free_parking": to_free_parking,
+            "each_other_player": each_other_player,
+            "per_player_amount": per_player_amount,
+            "amount": amount,
+            "description": description,
+            "advance_turn_after": advance_turn_after,
+        }
+        game_state.automation_enabled = False
+        game_state.automation_pause_reason = (
+            f"Insufficient funds: {player.name} owes £{amount} ({description}) but has £{player.cash}"
+        )
+        events.append(
+            f"PAUSED: {player.name} cannot cover £{amount} ({description}) with £{player.cash}"
+        )
+        return False
+
+    if each_other_player and per_player_amount is not None:
+        other_players = [p for p in game_state.players.values() if p.id != player.id]
+        player.cash -= amount
+        for other in other_players:
+            other.cash += per_player_amount
+            add_transaction(
+                "card",
+                player.name,
+                other.name,
+                per_player_amount,
+                description,
+            )
+        events.append(f"{player.name} paid £{per_player_amount} to each player (£{amount} total)")
+    elif to_player_id is not None and to_player_id in game_state.players:
+        owner = game_state.players[to_player_id]
+        player.cash -= amount
+        owner.cash += amount
+        add_transaction("rent", player.name, owner.name, amount, description)
+        events.append(f"{player.name} paid £{amount} rent to {owner.name}")
+    elif to_free_parking:
+        player.cash -= amount
+        game_state.free_parking_pot += amount
+        add_transaction("fine", player.name, "Free Parking", amount, description)
+        events.append(f"{player.name} paid £{amount} to Free Parking ({description})")
+    else:
+        player.cash -= amount
+        add_transaction("transfer", player.name, "Bank", amount, description)
+        events.append(f"{player.name} paid £{amount} to Bank ({description})")
+    return True
+
+
+def _resolve_space(
+    player: Player,
+    dice_total: int,
+    is_automated: bool,
+    events: list[str],
+    turn_event: dict,
+    advance_turn_after: bool,
+    depth: int = 0,
+):
+    if depth > 3:
+        return
+
+    space = BOARD_SPACES[player.position]
+    space_name = get_space_name(player.position, get_display_name)
+    space_type = space["type"]
+
+    if space_type == "go":
+        events.append(f"Landed on Go")
+    elif space_type == "jail":
+        events.append(f"Just Visiting Jail")
+    elif space_type == "go_to_jail":
+        _send_to_jail(player, events, "landed on Go to Jail")
+    elif space_type == "free_parking":
+        if game_state.free_parking_pot > 0:
+            pot = game_state.free_parking_pot
+            player.cash += pot
+            game_state.free_parking_pot = 0
+            add_transaction("free_parking", "Free Parking", player.name, pot, "Collected Free Parking pot")
+            events.append(f"{player.name} collected £{pot} from Free Parking!")
+        else:
+            events.append("Landed on Free Parking (pot is £0)")
+    elif space_type == "tax":
+        amount = space["amount"]
+        _attempt_payment(
+            player,
+            amount,
+            space_name,
+            events,
+            to_free_parking=True,
+            advance_turn_after=advance_turn_after,
+        )
+    elif space_type in ("chance", "community_chest"):
+        card = _draw_card(space_type)
+        card_text = format_card_text(card, get_display_name)
+        deck_label = "Chance" if space_type == "chance" else "Community Chest"
+        turn_event["card_drawn"] = {
+            "deck": deck_label,
+            "id": card["id"],
+            "text": card_text,
+        }
+        events.append(f"Drew {deck_label}: {card_text}")
+        action = card["action"]
+
+        if action == "collect":
+            amt = card["amount"]
+            player.cash += amt
+            add_transaction("card", "Bank", player.name, amt, f"{deck_label}: {card_text}")
+            events.append(f"{player.name} received £{amt} from Bank")
+        elif action == "pay_fine":
+            _attempt_payment(
+                player,
+                card["amount"],
+                f"{deck_label}: {card_text}",
+                events,
+                to_free_parking=True,
+                advance_turn_after=advance_turn_after,
+            )
+        elif action == "repairs":
+            houses = 0
+            hotels = 0
+            for prop_id, owner_id in game_state.property_owners.items():
+                if owner_id == player.id:
+                    owned = game_state.owned_properties.get(prop_id)
+                    if owned:
+                        if owned.has_hotel:
+                            hotels += 1
+                        else:
+                            houses += owned.houses
+            total_repair = houses * card["per_house"] + hotels * card["per_hotel"]
+            if total_repair > 0:
+                _attempt_payment(
+                    player,
+                    total_repair,
+                    f"{deck_label}: Repairs ({houses}h, {hotels}H)",
+                    events,
+                    to_free_parking=True,
+                    advance_turn_after=advance_turn_after,
+                )
+            else:
+                events.append("No buildings owned — £0 repairs")
+        elif action == "collect_from_all":
+            amt = card["amount"]
+            total_received = 0
+            for other in game_state.players.values():
+                if other.id != player.id:
+                    paid = min(other.cash, amt)
+                    if paid > 0:
+                        other.cash -= paid
+                        player.cash += paid
+                        total_received += paid
+                        add_transaction("card", other.name, player.name, paid, f"{deck_label}: {card_text}")
+            events.append(f"{player.name} collected £{total_received} total from other players")
+        elif action == "pay_each_player":
+            amt = card["amount"]
+            others = [p for p in game_state.players.values() if p.id != player.id]
+            total = amt * len(others)
+            if total > 0:
+                _attempt_payment(
+                    player,
+                    total,
+                    f"{deck_label}: {card_text}",
+                    events,
+                    each_other_player=True,
+                    per_player_amount=amt,
+                    advance_turn_after=advance_turn_after,
+                )
+        elif action == "get_out_of_jail":
+            player.get_out_of_jail_cards += 1
+            events.append(f"{player.name} kept Get Out of Jail Free card (total: {player.get_out_of_jail_cards})")
+        elif action == "go_to_jail":
+            _send_to_jail(player, events, deck_label)
+        elif action == "move_to":
+            target = card["target_pos"]
+            if card.get("collect_go", False) and (target < player.position or target == 0):
+                player.cash += 200
+                add_transaction("go", "Bank", player.name, 200, "Passed Go (£200)")
+                events.append(f"{player.name} passed Go and collected £200")
+            player.position = target
+            turn_event["landed_space_index"] = player.position
+            turn_event["landed_space_name"] = get_space_name(player.position, get_display_name)
+            _resolve_space(player, dice_total, is_automated, events, turn_event, advance_turn_after, depth + 1)
+        elif action == "move_back":
+            player.position = (player.position - card["spaces"]) % 40
+            turn_event["landed_space_index"] = player.position
+            turn_event["landed_space_name"] = get_space_name(player.position, get_display_name)
+            events.append(f"Moved back to {turn_event['landed_space_name']}")
+            _resolve_space(player, dice_total, is_automated, events, turn_event, advance_turn_after, depth + 1)
+    elif space_type == "property":
+        prop_id = space["property_id"]
+        prop_data = PROPERTIES_DATA[prop_id]
+        owner_id = game_state.property_owners.get(prop_id)
+
+        if owner_id is None:
+            cost = prop_data["purchase_cost"]
+            if is_automated:
+                cfg = player.automation
+                if cfg.auto_buy and (player.cash - cost) >= cfg.min_cash_reserve:
+                    player.cash -= cost
+                    game_state.property_owners[prop_id] = player.id
+                    game_state.owned_properties[prop_id] = OwnedProperty(property_id=prop_id)
+                    add_transaction("buy", player.name, "Bank", cost, f"Bought {space_name}")
+                    events.append(f"{player.name} bought {space_name} for £{cost}")
+                else:
+                    reason = "auto-buy disabled" if not cfg.auto_buy else f"reserve £{cfg.min_cash_reserve} / cash £{player.cash}"
+                    events.append(f"{player.name} skipped buying {space_name} (£{cost}, {reason})")
+            else:
+                turn_event["can_buy_property"] = {
+                    "property_id": prop_id,
+                    "name": space_name,
+                    "cost": cost,
+                    "can_afford": player.cash >= cost,
+                }
+                events.append(f"{space_name} is unowned (£{cost})")
+        elif owner_id == player.id:
+            events.append(f"{player.name} already owns {space_name}")
+        else:
+            owned_prop = game_state.owned_properties.get(prop_id)
+            if owned_prop and owned_prop.is_mortgaged:
+                events.append(f"{space_name} is mortgaged — no rent due")
+            else:
+                rent = calculate_rent(prop_id, dice_total)
+                if rent > 0:
+                    _attempt_payment(
+                        player,
+                        rent,
+                        f"Rent for {space_name}",
+                        events,
+                        to_player_id=owner_id,
+                        advance_turn_after=advance_turn_after,
+                    )
+
+
+def _perform_auto_build(player: Player, events: list[str]):
+    cfg = player.automation
+    if not cfg.auto_build:
+        return
+
+    builds_done = 0
+    max_builds_per_turn = 4
+
+    while builds_done < max_builds_per_turn:
+        built_this_pass = False
+        for color, prop_ids in COLOR_GROUPS.items():
+            # Must own every property in the group and none may be mortgaged
+            if not all(game_state.property_owners.get(pid) == player.id for pid in prop_ids):
+                continue
+            owned_list = [game_state.owned_properties.get(pid) for pid in prop_ids]
+            if any(o is None or o.is_mortgaged for o in owned_list):
+                continue
+
+            # Pick the property with the fewest buildings (even building rule)
+            def level(pid: str) -> int:
+                o = game_state.owned_properties[pid]
+                return 5 if o.has_hotel else o.houses
+
+            candidates = [pid for pid in prop_ids if level(pid) < 5]
+            if not candidates:
+                continue
+            target_pid = min(candidates, key=level)
+            house_cost = PROPERTIES_DATA[target_pid]["house_cost"]
+            if (player.cash - house_cost) < cfg.min_cash_reserve:
+                continue
+
+            owned = game_state.owned_properties[target_pid]
+            prop_name = get_display_name(target_pid)
+            player.cash -= house_cost
+            if owned.houses == 4:
+                owned.houses = 0
+                owned.has_hotel = True
+                add_transaction("build", player.name, "Bank", house_cost, f"Auto-built hotel on {prop_name}")
+                events.append(f"{player.name} auto-built hotel on {prop_name} (£{house_cost})")
+            else:
+                owned.houses += 1
+                add_transaction("build", player.name, "Bank", house_cost, f"Auto-built house #{owned.houses} on {prop_name}")
+                events.append(f"{player.name} auto-built house #{owned.houses} on {prop_name} (£{house_cost})")
+
+            builds_done += 1
+            built_this_pass = True
+            if builds_done >= max_builds_per_turn:
+                break
+
+        if not built_this_pass:
+            break
+
+
+def _advance_turn_index():
+    if len(game_state.turn_order) > 0:
+        prev_id = game_state.turn_order[game_state.current_turn_index]
+        if prev_id in game_state.players:
+            game_state.players[prev_id].consecutive_doubles = 0
+        game_state.current_turn_index = (game_state.current_turn_index + 1) % len(game_state.turn_order)
+    game_state.manual_turn_rolled = False
+
+
+def execute_turn(
+    manual: bool = False,
+    die1_override: Optional[int] = None,
+    die2_override: Optional[int] = None,
+) -> dict:
+    if len(game_state.turn_order) == 0:
+        raise HTTPException(status_code=400, detail="No players in game")
+    if game_state.pending_payment is not None:
+        raise HTTPException(status_code=400, detail="Resolve pending payment before continuing")
+
+    player_id = game_state.turn_order[game_state.current_turn_index]
+    player = game_state.players[player_id]
+    is_automated = not manual
+
+    die1 = die1_override if die1_override is not None else random.randint(1, 6)
+    die2 = die2_override if die2_override is not None else random.randint(1, 6)
+    if not (1 <= die1 <= 6 and 1 <= die2 <= 6):
+        raise HTTPException(status_code=400, detail="Dice values must be between 1 and 6")
+
+    dice_total = die1 + die2
+    is_double = die1 == die2
+    events: list[str] = []
+    escaped_jail_on_double = False
+
+    turn_event: dict = {
+        "timestamp": datetime.now().isoformat(),
+        "player_id": player.id,
+        "player_name": player.name,
+        "manual": manual,
+        "die1": die1,
+        "die2": die2,
+        "total": dice_total,
+        "is_double": is_double,
+        "start_position": player.position,
+        "landed_space_index": player.position,
+        "landed_space_name": get_space_name(player.position, get_display_name),
+        "card_drawn": None,
+        "can_buy_property": None,
+        "extra_turn": False,
+        "events": events,
+    }
+
+    # Handle Jail
+    if player.in_jail:
+        if player.get_out_of_jail_cards > 0 and (manual or player.automation.auto_pay_jail_fine):
+            player.get_out_of_jail_cards -= 1
+            player.in_jail = False
+            player.jail_turns = 0
+            events.append(f"{player.name} used Get Out of Jail Free card")
+        elif is_automated and player.automation.auto_pay_jail_fine and player.cash >= 50:
+            _attempt_payment(player, 50, "Jail fine", events, to_free_parking=True, advance_turn_after=False)
+            player.in_jail = False
+            player.jail_turns = 0
+        else:
+            if is_double:
+                player.in_jail = False
+                player.jail_turns = 0
+                escaped_jail_on_double = True
+                events.append(f"{player.name} rolled doubles ({die1}+{die2}) and left Jail!")
+            else:
+                player.jail_turns += 1
+                if player.jail_turns >= 3:
+                    paid = _attempt_payment(
+                        player,
+                        50,
+                        "Mandatory 3rd-turn Jail fine",
+                        events,
+                        to_free_parking=True,
+                        advance_turn_after=True,
+                    )
+                    if not paid:
+                        game_state.last_turn_event = turn_event
+                        save_game_state()
+                        return turn_event
+                    player.in_jail = False
+                    player.jail_turns = 0
+                    events.append(f"{player.name} paid £50 on 3rd Jail turn and moves {dice_total}")
+                else:
+                    events.append(f"{player.name} rolled {die1}+{die2} and stays in Jail (turn {player.jail_turns}/3)")
+                    if is_automated:
+                        _advance_turn_index()
+                    else:
+                        game_state.manual_turn_rolled = True
+                    game_state.last_turn_event = turn_event
+                    save_game_state()
+                    return turn_event
+
+    # Track consecutive doubles (not counting escaping jail on doubles)
+    if is_double and not escaped_jail_on_double:
+        player.consecutive_doubles += 1
+        if player.consecutive_doubles >= 3:
+            _send_to_jail(player, events, "rolled 3 consecutive doubles")
+            turn_event["landed_space_index"] = player.position
+            turn_event["landed_space_name"] = get_space_name(player.position, get_display_name)
+            if is_automated:
+                _advance_turn_index()
+            else:
+                game_state.manual_turn_rolled = True
+            game_state.last_turn_event = turn_event
+            save_game_state()
+            return turn_event
+    else:
+        player.consecutive_doubles = 0
+
+    # Move player
+    old_pos = player.position
+    new_pos = (old_pos + dice_total) % 40
+    if new_pos < old_pos:
+        player.cash += 200
+        add_transaction("go", "Bank", player.name, 200, "Passed Go (£200)")
+        events.append(f"{player.name} passed Go and collected £200")
+
+    player.position = new_pos
+    turn_event["landed_space_index"] = new_pos
+    turn_event["landed_space_name"] = get_space_name(new_pos, get_display_name)
+    events.append(f"{player.name} rolled {die1}+{die2}={dice_total} -> {turn_event['landed_space_name']}")
+
+    gets_extra_turn = is_double and not escaped_jail_on_double
+    _resolve_space(
+        player,
+        dice_total,
+        is_automated,
+        events,
+        turn_event,
+        advance_turn_after=not gets_extra_turn,
+    )
+
+    # Re-check extra turn in case player was sent to Jail by space/card
+    if player.in_jail:
+        gets_extra_turn = False
+
+    # Optional auto-build for automated player when no payment is pending
+    if is_automated and game_state.pending_payment is None:
+        _perform_auto_build(player, events)
+
+    if game_state.pending_payment is None:
+        if gets_extra_turn:
+            turn_event["extra_turn"] = True
+            events.append(f"Doubles! {player.name} rolls again")
+            game_state.manual_turn_rolled = False
+        else:
+            if is_automated:
+                _advance_turn_index()
+            else:
+                game_state.manual_turn_rolled = True
+
+    game_state.last_turn_event = turn_event
+    save_game_state()
+    return turn_event
+
+
+@app.post("/automation/config")
+async def update_automation_config(request: AutomationConfigRequest):
+    if request.turn_delay_seconds is not None:
+        if request.turn_delay_seconds < 1 or request.turn_delay_seconds > 60:
+            raise HTTPException(status_code=400, detail="Turn delay must be between 1 and 60 seconds")
+        game_state.turn_delay_seconds = round(float(request.turn_delay_seconds), 1)
+
+    if request.enabled is not None:
+        if request.enabled and game_state.pending_payment is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="Settle or dismiss the pending payment before resuming automation",
+            )
+        game_state.automation_enabled = request.enabled
+        if request.enabled:
+            game_state.automation_pause_reason = None
+
+    save_game_state()
+    return {
+        "enabled": game_state.automation_enabled,
+        "turn_delay_seconds": game_state.turn_delay_seconds,
+        "pause_reason": game_state.automation_pause_reason,
+    }
+
+
+@app.post("/players/{player_id}/automation")
+async def update_player_automation(player_id: int, request: PlayerAutomationRequest):
+    if player_id not in game_state.players:
+        raise HTTPException(status_code=404, detail="Player not found")
+    player = game_state.players[player_id]
+    cfg = player.automation
+    if request.enabled is not None:
+        cfg.enabled = request.enabled
+    if request.auto_buy is not None:
+        cfg.auto_buy = request.auto_buy
+    if request.min_cash_reserve is not None:
+        if request.min_cash_reserve < 0:
+            raise HTTPException(status_code=400, detail="Minimum cash reserve cannot be negative")
+        cfg.min_cash_reserve = request.min_cash_reserve
+    if request.auto_pay_jail_fine is not None:
+        cfg.auto_pay_jail_fine = request.auto_pay_jail_fine
+    if request.auto_build is not None:
+        cfg.auto_build = request.auto_build
+    save_game_state()
+    return {"player_id": player.id, "automation": cfg.model_dump()}
+
+
+@app.post("/automation/step")
+async def automation_step(request: Optional[AutomationStepRequest] = None):
+    req = request or AutomationStepRequest()
+    if len(game_state.turn_order) == 0:
+        raise HTTPException(status_code=400, detail="Add players before running automation")
+    if game_state.pending_payment is not None:
+        raise HTTPException(status_code=400, detail="Resolve pending payment before continuing")
+
+    curr_id = game_state.turn_order[game_state.current_turn_index]
+    curr_player = game_state.players[curr_id]
+
+    if not curr_player.automation.enabled and not req.force:
+        return {
+            "paused_for_manual": True,
+            "player_id": curr_player.id,
+            "player_name": curr_player.name,
+            "message": f"Waiting for manual player {curr_player.name}",
+        }
+
+    turn_event = execute_turn(manual=False, die1_override=req.die1, die2_override=req.die2)
+    return {"paused_for_manual": False, "turn_event": turn_event}
+
+
+@app.post("/automation/roll")
+async def manual_roll(request: Optional[ManualRollRequest] = None):
+    req = request or ManualRollRequest()
+    turn_event = execute_turn(manual=True, die1_override=req.die1, die2_override=req.die2)
+    return {"turn_event": turn_event}
+
+
+@app.post("/automation/settle-pending")
+async def settle_pending_payment():
+    pending = game_state.pending_payment
+    if not pending:
+        raise HTTPException(status_code=400, detail="No pending payment to settle")
+
+    player = game_state.players.get(pending["player_id"])
+    if not player:
+        game_state.pending_payment = None
+        game_state.automation_pause_reason = None
+        save_game_state()
+        return {"message": "Player no longer in game; pending payment cleared"}
+
+    amount = pending["amount"]
+    if player.cash < amount:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{player.name} still needs £{amount - player.cash} more (has £{player.cash}, owes £{amount})",
+        )
+
+    events: list[str] = []
+    game_state.pending_payment = None
+    game_state.automation_pause_reason = None
+    _attempt_payment(
+        player,
+        amount,
+        pending["description"],
+        events,
+        to_player_id=pending.get("to_player_id"),
+        to_free_parking=pending.get("to_free_parking", False),
+        each_other_player=pending.get("each_other_player", False),
+        per_player_amount=pending.get("per_player_amount"),
+        advance_turn_after=pending.get("advance_turn_after", True),
+    )
+
+    if pending.get("advance_turn_after", True):
+        _advance_turn_index()
+
+    save_game_state()
+    return {"message": "Pending payment settled", "events": events}
+
+
+@app.post("/automation/dismiss-pending")
+async def dismiss_pending_payment():
+    if not game_state.pending_payment:
+        raise HTTPException(status_code=400, detail="No pending payment to dismiss")
+    advance = game_state.pending_payment.get("advance_turn_after", True)
+    game_state.pending_payment = None
+    game_state.automation_pause_reason = None
+    if advance:
+        _advance_turn_index()
+    save_game_state()
+    return {"message": "Pending payment dismissed"}
+
+
 @app.post("/turn/next")
 async def next_turn():
     if len(game_state.turn_order) == 0:
         raise HTTPException(status_code=400, detail="No players in turn order")
-    game_state.current_turn_index = (game_state.current_turn_index + 1) % len(game_state.turn_order)
+    _advance_turn_index()
     save_game_state()
     current_player_id = game_state.turn_order[game_state.current_turn_index]
     return {
@@ -1217,6 +1975,14 @@ async def reset_game():
     game_state.next_transaction_id = 1
     game_state.turn_order.clear()
     game_state.current_turn_index = 0
+    game_state.automation_enabled = False
+    game_state.turn_delay_seconds = 6.0
+    game_state.automation_pause_reason = None
+    game_state.pending_payment = None
+    game_state.last_turn_event = None
+    game_state.manual_turn_rolled = False
+    game_state.chance_deck = _new_shuffled_deck(len(CHANCE_CARDS))
+    game_state.community_chest_deck = _new_shuffled_deck(len(COMMUNITY_CHEST_CARDS))
     save_game_state()
     return {"message": "Game reset"}
 
