@@ -51,6 +51,7 @@ export function MonopolyBoard({
   onManualRoll,
 }: MonopolyBoardProps) {
   const [selectedSpaceIdx, setSelectedSpaceIdx] = useState<number | null>(null)
+  const [focusedPlayerId, setFocusedPlayerId] = useState<number | null>(null)
 
   const selectedSpace: BoardSpace | null =
     selectedSpaceIdx !== null ? gameState.board[selectedSpaceIdx] ?? null : null
@@ -76,6 +77,13 @@ export function MonopolyBoard({
           {gameState.board.map(space => {
             const { row, col } = getGridCoords(space.index)
             const playersHere = playersByPos[space.index] || []
+            const hasPlayers = playersHere.length > 0
+            const hasCurrentPlayer = Boolean(
+              currentTurnPlayer && playersHere.some(p => p.id === currentTurnPlayer.id)
+            )
+            const hasFocusedPlayer = Boolean(
+              focusedPlayerId !== null && playersHere.some(p => p.id === focusedPlayerId)
+            )
             const isCorner = space.index % 10 === 0
             const isSelected = selectedSpaceIdx === space.index
             const isLastLanded = lastEvent?.landed_space_index === space.index
@@ -90,6 +98,21 @@ export function MonopolyBoard({
             else if (space.type === 'tax') spaceBg = 'bg-rose-50'
             else if (isCorner) spaceBg = 'bg-emerald-100'
             if (space.is_mortgaged) spaceBg = 'bg-gray-200'
+            if (hasCurrentPlayer) spaceBg = 'bg-yellow-100'
+            else if (hasPlayers) spaceBg = 'bg-amber-50'
+
+            let highlightClass = ''
+            if (hasFocusedPlayer) {
+              highlightClass = 'ring-[4px] ring-fuchsia-500 shadow-xl z-30'
+            } else if (hasCurrentPlayer) {
+              highlightClass = 'ring-[3px] ring-yellow-400 shadow-lg shadow-yellow-400/50 z-20'
+            } else if (hasPlayers) {
+              highlightClass = 'ring-2 ring-amber-500 shadow-md z-10'
+            } else if (isSelected) {
+              highlightClass = 'ring-2 ring-blue-600 z-10'
+            } else if (isLastLanded) {
+              highlightClass = 'ring-2 ring-amber-300 z-10'
+            }
 
             return (
               <button
@@ -97,13 +120,13 @@ export function MonopolyBoard({
                 type="button"
                 onClick={() => setSelectedSpaceIdx(isSelected ? null : space.index)}
                 style={{ gridRow: row, gridColumn: col }}
-                className={`relative flex flex-col justify-between text-left ${spaceBg} hover:brightness-95 transition min-h-[66px] sm:min-h-[76px] p-1 overflow-hidden ${
-                  isSelected ? 'ring-2 ring-blue-600 z-10' : ''
-                } ${isLastLanded ? 'ring-2 ring-amber-400 z-10' : ''}`}
-                title={`#${space.index} ${space.name}`}
+                className={`relative flex flex-col justify-between text-left ${spaceBg} hover:brightness-95 transition min-h-[76px] sm:min-h-[88px] p-1 ${highlightClass}`}
+                title={`#${space.index} ${space.name}${
+                  hasPlayers ? ` — Players here: ${playersHere.map(p => p.name).join(', ')}` : ''
+                }`}
               >
                 {space.type === 'property' && space.color && (
-                  <div className={`w-full h-2.5 -mx-1 -mt-1 px-1 mb-0.5 flex items-center justify-center gap-0.5 ${COLOR_BAR[space.color] || 'bg-gray-400'}`}>
+                  <div className={`w-[calc(100%+0.5rem)] h-2.5 -mx-1 -mt-1 px-1 mb-0.5 flex items-center justify-center gap-0.5 ${COLOR_BAR[space.color] || 'bg-gray-400'}`}>
                     {space.has_hotel && (
                       <span className="text-[9px] font-bold bg-red-700 text-white px-1 rounded leading-tight">H</span>
                     )}
@@ -117,7 +140,7 @@ export function MonopolyBoard({
                   </div>
                 )}
 
-                <div className="flex-1 flex flex-col justify-between w-full">
+                <div className="flex-1 flex flex-col justify-between w-full min-w-0">
                   <div className="text-[9px] sm:text-[10px] font-semibold leading-tight text-gray-900 line-clamp-2 break-words">
                     {space.name}
                   </div>
@@ -136,11 +159,11 @@ export function MonopolyBoard({
                       <span className="text-[9px] font-bold text-emerald-800">+£200</span>
                     )}
                     {space.is_mortgaged && (
-                      <span className="text-[8px] font-bold bg-gray-700 text-white px-1 rounded">M</span>
+                      <span className="text-[8px] font-bold bg-gray-700 text-white px-1 rounded-sm">M</span>
                     )}
                     {ownerColor && !space.is_mortgaged && (
                       <span
-                        className={`text-[8px] font-bold px-1 rounded border ${ownerColor}`}
+                        className={`text-[8px] font-bold px-1 rounded-sm border opacity-90 ${ownerColor}`}
                         title={`Owned by ${space.owner_name}`}
                       >
                         {getInitials(space.owner_name || '?')}
@@ -149,19 +172,31 @@ export function MonopolyBoard({
                   </div>
                 </div>
 
-                {playersHere.length > 0 && (
-                  <div className="flex flex-wrap gap-0.5 mt-0.5">
+                {hasPlayers && (
+                  <div className="flex flex-wrap items-center justify-center gap-1 mt-1 pt-0.5">
                     {playersHere.map(p => {
                       const isCurr = currentTurnPlayer?.id === p.id
+                      const isFocused = focusedPlayerId === p.id
                       return (
                         <span
                           key={p.id}
-                          className={`inline-flex items-center justify-center text-[8px] sm:text-[9px] font-bold rounded-full w-4 h-4 sm:w-5 sm:h-5 border shadow-sm ${getPlayerTokenColor(p.id, gameState.turn_order)} ${
-                            isCurr ? 'ring-2 ring-yellow-300 scale-110' : ''
-                          }`}
-                          title={`${p.name} (£${p.cash})${p.in_jail ? ' - In Jail' : ''}`}
+                          className="relative inline-flex items-center justify-center"
+                          title={`${p.name} (£${p.cash})${p.in_jail ? ' - In Jail' : ''}${isCurr ? ' - Current Turn' : ''}`}
                         >
-                          {p.in_jail ? <Lock className="h-2.5 w-2.5" /> : getInitials(p.name)}
+                          {(isCurr || isFocused) && (
+                            <span
+                              className={`absolute inset-0 rounded-full animate-ping opacity-75 ${
+                                isFocused ? 'bg-fuchsia-400' : 'bg-yellow-400'
+                              }`}
+                            />
+                          )}
+                          <span
+                            className={`relative inline-flex items-center justify-center text-[10px] sm:text-xs font-extrabold rounded-full w-6 h-6 sm:w-7 sm:h-7 border-2 border-white shadow-md ${getPlayerTokenColor(p.id, gameState.turn_order)} ${
+                              isCurr ? 'ring-2 ring-yellow-400 scale-110' : ''
+                            }`}
+                          >
+                            {p.in_jail ? <Lock className="h-3.5 w-3.5" /> : getInitials(p.name)}
+                          </span>
                         </span>
                       )
                     })}
@@ -300,19 +335,35 @@ export function MonopolyBoard({
                     const p = gameState.players.find(pl => pl.id === pid)
                     if (!p) return null
                     const isCurr = currentTurnPlayer?.id === p.id
+                    const isFocused = focusedPlayerId === p.id
                     return (
-                      <div
+                      <button
                         key={p.id}
-                        className={`flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs bg-white border ${
-                          isCurr ? 'ring-2 ring-emerald-600 font-bold' : 'border-gray-200'
+                        type="button"
+                        onMouseEnter={() => setFocusedPlayerId(p.id)}
+                        onMouseLeave={() => setFocusedPlayerId(null)}
+                        onClick={() => {
+                          setSelectedSpaceIdx(p.position)
+                          setFocusedPlayerId(isFocused ? null : p.id)
+                        }}
+                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs bg-white border transition cursor-pointer ${
+                          isFocused
+                            ? 'ring-2 ring-fuchsia-500 border-fuchsia-400 font-bold'
+                            : isCurr
+                              ? 'ring-2 ring-yellow-400 border-yellow-400 font-bold shadow-sm'
+                              : 'border-gray-200 hover:border-gray-400'
                         }`}
+                        title={`Highlight ${p.name}'s current square (#${p.position} ${p.space_name})`}
                       >
-                        <span className={`inline-flex items-center justify-center w-4 h-4 rounded-full text-[9px] font-bold ${getPlayerTokenColor(p.id, gameState.turn_order)}`}>
+                        <span className={`inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-extrabold border border-white shadow-sm ${getPlayerTokenColor(p.id, gameState.turn_order)}`}>
                           {getInitials(p.name)}
                         </span>
                         <span>{p.name}</span>
                         <span className="text-emerald-700 font-semibold">£{p.cash}</span>
-                      </div>
+                        <span className="text-[11px] text-gray-500 font-normal">
+                          · {p.space_name}{p.in_jail ? ' (Jail)' : ''}
+                        </span>
+                      </button>
                     )
                   })}
                 </div>
