@@ -66,12 +66,14 @@ export function MonopolyBoard({
 
   return (
     <div className="space-y-4">
-      <div className="bg-emerald-950/90 p-2 sm:p-2.5 rounded-xl shadow-xl overflow-x-auto max-w-[872px] mx-auto">
+      <div className="bg-emerald-950/90 p-2 sm:p-2.5 rounded-xl shadow-xl overflow-x-auto w-fit max-w-full mx-auto">
         <div
-          className="grid gap-[2px] bg-gray-800 border-2 border-gray-900 rounded-lg mx-auto min-w-[624px] max-w-[848px]"
+          className="grid gap-[2px] bg-gray-800 border-2 border-gray-900 rounded-lg mx-auto"
           style={{
-            gridTemplateColumns: '1.35fr repeat(9, 1fr) 1.35fr',
-            gridTemplateRows: '1.35fr repeat(9, 1fr) 1.35fr',
+            width: 'clamp(624px, calc(100vh - 160px), 848px)',
+            height: 'clamp(624px, calc(100vh - 160px), 848px)',
+            gridTemplateColumns: 'minmax(0, 1.35fr) repeat(9, minmax(0, 1fr)) minmax(0, 1.35fr)',
+            gridTemplateRows: 'minmax(0, 1.35fr) repeat(9, minmax(0, 1fr)) minmax(0, 1.35fr)',
           }}
         >
           {gameState.board.map(space => {
@@ -120,7 +122,7 @@ export function MonopolyBoard({
                 type="button"
                 onClick={() => setSelectedSpaceIdx(isSelected ? null : space.index)}
                 style={{ gridRow: row, gridColumn: col }}
-                className={`relative flex flex-col justify-between text-left ${spaceBg} hover:brightness-95 transition min-h-[60px] sm:min-h-[70px] p-1 ${highlightClass}`}
+                className={`relative flex flex-col justify-between text-left ${spaceBg} hover:brightness-95 transition h-full w-full min-h-0 min-w-0 overflow-hidden p-1 ${highlightClass}`}
                 title={`#${space.index} ${space.name}${
                   hasPlayers ? ` — Players here: ${playersHere.map(p => p.name).join(', ')}` : ''
                 }`}
@@ -182,10 +184,11 @@ export function MonopolyBoard({
                 </div>
 
                 {hasPlayers && (
-                  <div className="flex flex-wrap items-center justify-center gap-1 mt-1 pt-0.5">
+                  <div className="absolute inset-x-0.5 bottom-0.5 flex flex-wrap items-center justify-center gap-0.5 pointer-events-none z-10">
                     {playersHere.map(p => {
                       const isCurr = currentTurnPlayer?.id === p.id
                       const isFocused = focusedPlayerId === p.id
+                      const crowded = playersHere.length > 2
                       return (
                         <span
                           key={p.id}
@@ -200,11 +203,15 @@ export function MonopolyBoard({
                             />
                           )}
                           <span
-                            className={`relative inline-flex items-center justify-center text-[10px] sm:text-xs font-extrabold rounded-full w-6 h-6 sm:w-7 sm:h-7 border-2 border-white shadow-md ${getPlayerTokenColor(p.id, gameState.turn_order)} ${
+                            className={`relative inline-flex items-center justify-center font-extrabold rounded-full border-2 border-white shadow-md ${
+                              crowded
+                                ? 'w-4 h-4 sm:w-5 sm:h-5 text-[8px] sm:text-[9px]'
+                                : 'w-5 h-5 sm:w-6 sm:h-6 text-[9px] sm:text-[11px]'
+                            } ${getPlayerTokenColor(p.id, gameState.turn_order)} ${
                               isCurr ? 'ring-2 ring-yellow-400 scale-110' : ''
                             }`}
                           >
-                            {p.in_jail ? <Lock className="h-3.5 w-3.5" /> : getInitials(p.name)}
+                            {p.in_jail ? <Lock className={crowded ? 'h-2.5 w-2.5' : 'h-3 w-3'} /> : getInitials(p.name)}
                           </span>
                         </span>
                       )
@@ -217,7 +224,7 @@ export function MonopolyBoard({
 
           {/* Center 9x9 area */}
           <div
-            className="bg-[#e3f4e5] p-2.5 sm:p-4 flex flex-col items-center justify-between gap-2"
+            className="bg-[#e3f4e5] p-2.5 sm:p-4 flex flex-col items-center justify-between gap-2 min-h-0 min-w-0 overflow-y-auto"
             style={{ gridRow: '2 / 11', gridColumn: '2 / 11' }}
           >
             <div className="text-center space-y-1">
