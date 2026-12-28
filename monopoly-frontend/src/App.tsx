@@ -434,14 +434,26 @@ function App() {
   }
 
   const getBuildingDisplay = (prop: Property) => {
-    if (prop.has_hotel) return <Hotel className="h-4 w-4 text-red-500" />
+    if (prop.has_hotel) {
+      return (
+        <span
+          className="inline-flex items-center gap-0.5 bg-white text-red-600 border border-gray-900/20 shadow-sm rounded-full px-1.5 py-0.5"
+          title="Hotel"
+        >
+          <Hotel className="h-4 w-4 text-red-600" />
+        </span>
+      )
+    }
     if (prop.houses && prop.houses > 0) {
       return (
-        <div className="flex gap-0.5">
+        <span
+          className="inline-flex items-center gap-0.5 bg-white text-emerald-700 border border-gray-900/20 shadow-sm rounded-full px-1.5 py-0.5"
+          title={`${prop.houses} house${prop.houses > 1 ? 's' : ''}`}
+        >
           {Array.from({ length: prop.houses }).map((_, i) => (
-            <Home key={i} className="h-3 w-3 text-green-600" />
+            <Home key={i} className="h-3.5 w-3.5 text-emerald-700 fill-emerald-500" />
           ))}
-        </div>
+        </span>
       )
     }
     return null

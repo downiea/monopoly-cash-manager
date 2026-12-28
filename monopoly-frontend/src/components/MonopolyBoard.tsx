@@ -66,9 +66,9 @@ export function MonopolyBoard({
 
   return (
     <div className="space-y-4">
-      <div className="bg-emerald-950/90 p-2 sm:p-3 rounded-xl shadow-xl overflow-x-auto">
+      <div className="bg-emerald-950/90 p-2 sm:p-2.5 rounded-xl shadow-xl overflow-x-auto max-w-[872px] mx-auto">
         <div
-          className="grid gap-[2px] bg-gray-800 border-2 border-gray-900 rounded-lg mx-auto min-w-[780px] max-w-[1060px]"
+          className="grid gap-[2px] bg-gray-800 border-2 border-gray-900 rounded-lg mx-auto min-w-[624px] max-w-[848px]"
           style={{
             gridTemplateColumns: '1.35fr repeat(9, 1fr) 1.35fr',
             gridTemplateRows: '1.35fr repeat(9, 1fr) 1.35fr',
@@ -120,20 +120,29 @@ export function MonopolyBoard({
                 type="button"
                 onClick={() => setSelectedSpaceIdx(isSelected ? null : space.index)}
                 style={{ gridRow: row, gridColumn: col }}
-                className={`relative flex flex-col justify-between text-left ${spaceBg} hover:brightness-95 transition min-h-[76px] sm:min-h-[88px] p-1 ${highlightClass}`}
+                className={`relative flex flex-col justify-between text-left ${spaceBg} hover:brightness-95 transition min-h-[60px] sm:min-h-[70px] p-1 ${highlightClass}`}
                 title={`#${space.index} ${space.name}${
                   hasPlayers ? ` — Players here: ${playersHere.map(p => p.name).join(', ')}` : ''
                 }`}
               >
                 {space.type === 'property' && space.color && (
-                  <div className={`w-[calc(100%+0.5rem)] h-2.5 -mx-1 -mt-1 px-1 mb-0.5 flex items-center justify-center gap-0.5 ${COLOR_BAR[space.color] || 'bg-gray-400'}`}>
+                  <div className={`w-[calc(100%+0.5rem)] min-h-[14px] -mx-1 -mt-1 px-0.5 py-0.5 mb-0.5 flex items-center justify-center ${COLOR_BAR[space.color] || 'bg-gray-400'}`}>
                     {space.has_hotel && (
-                      <span className="text-[9px] font-bold bg-red-700 text-white px-1 rounded leading-tight">H</span>
+                      <span
+                        className="inline-flex items-center gap-0.5 bg-white text-red-600 border border-gray-900/40 shadow-sm rounded px-1 py-0.5 leading-none"
+                        title="Hotel"
+                      >
+                        <Hotel className="h-3.5 w-3.5 sm:h-4 sm:w-4 text-red-600" />
+                        <span className="text-[9px] font-extrabold tracking-tight">H</span>
+                      </span>
                     )}
                     {!space.has_hotel && (space.houses ?? 0) > 0 && (
-                      <span className="flex items-center gap-0.5">
+                      <span
+                        className="inline-flex items-center gap-[1px] sm:gap-0.5 bg-white border border-gray-900/40 shadow-sm rounded px-0.5 sm:px-1 py-0.5"
+                        title={`${space.houses} house${(space.houses ?? 0) > 1 ? 's' : ''}`}
+                      >
                         {Array.from({ length: space.houses ?? 0 }).map((_, i) => (
-                          <span key={i} className="w-1.5 h-1.5 rounded-full bg-lime-300 border border-green-900" />
+                          <Home key={i} className="h-2.5 w-2.5 sm:h-3 sm:w-3 text-emerald-700 fill-emerald-500" />
                         ))}
                       </span>
                     )}
@@ -208,11 +217,11 @@ export function MonopolyBoard({
 
           {/* Center 9x9 area */}
           <div
-            className="bg-[#e3f4e5] p-3 sm:p-5 flex flex-col items-center justify-between gap-3"
+            className="bg-[#e3f4e5] p-2.5 sm:p-4 flex flex-col items-center justify-between gap-2"
             style={{ gridRow: '2 / 11', gridColumn: '2 / 11' }}
           >
             <div className="text-center space-y-1">
-              <div className="inline-block bg-red-600 text-white font-black tracking-widest text-xl sm:text-3xl px-5 py-1.5 rounded border-2 border-white shadow">
+              <div className="inline-block bg-red-600 text-white font-black tracking-widest text-lg sm:text-2xl px-4 py-1 rounded border-2 border-white shadow">
                 MONOPOLY
               </div>
               <div className="flex items-center justify-center gap-2 text-xs text-emerald-900 font-medium">
@@ -302,13 +311,13 @@ export function MonopolyBoard({
                           <strong>{selectedSpace.owner_name ?? 'Unowned'}</strong>
                           {selectedSpace.is_mortgaged && ' (Mortgaged)'}
                           {selectedSpace.has_hotel && (
-                            <span className="inline-flex items-center ml-2 text-red-700 font-semibold">
-                              <Hotel className="h-3 w-3 mr-0.5" /> Hotel
+                            <span className="inline-flex items-center gap-0.5 ml-2 bg-white border border-red-300 text-red-700 font-semibold px-1.5 py-0.5 rounded shadow-xs">
+                              <Hotel className="h-3.5 w-3.5 text-red-600" /> Hotel
                             </span>
                           )}
                           {!selectedSpace.has_hotel && (selectedSpace.houses ?? 0) > 0 && (
-                            <span className="inline-flex items-center ml-2 text-green-700 font-semibold">
-                              <Home className="h-3 w-3 mr-0.5" /> {selectedSpace.houses} house(s)
+                            <span className="inline-flex items-center gap-0.5 ml-2 bg-white border border-emerald-300 text-emerald-700 font-semibold px-1.5 py-0.5 rounded shadow-xs">
+                              <Home className="h-3.5 w-3.5 text-emerald-700 fill-emerald-500" /> {selectedSpace.houses} house(s)
                             </span>
                           )}
                         </div>
