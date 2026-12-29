@@ -2284,6 +2284,8 @@ async def reorder_players(request: ReorderPlayersRequest):
     save_game_state()
     return {"turn_order": game_state.turn_order, "current_turn_index": game_state.current_turn_index}
 
+DEFAULT_RESET_PLAYERS = ("Andrew", "Mother", "Kirsty", "Father")
+
 @app.post("/game/reset")
 async def reset_game():
     game_state.players.clear()
@@ -2305,6 +2307,11 @@ async def reset_game():
     game_state.chance_deck = _new_shuffled_deck(len(CHANCE_CARDS))
     game_state.community_chest_deck = _new_shuffled_deck(len(COMMUNITY_CHEST_CARDS))
     game_state.next_auto_step_at = None
+    for name in DEFAULT_RESET_PLAYERS:
+        player = Player(id=game_state.next_player_id, name=name)
+        game_state.players[player.id] = player
+        game_state.turn_order.append(player.id)
+        game_state.next_player_id += 1
     save_game_state()
     return {"message": "Game reset"}
 
