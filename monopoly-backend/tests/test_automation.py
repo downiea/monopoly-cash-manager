@@ -13,6 +13,26 @@ def setup_function():
         os.remove(main.SAVE_FILE)
     client = TestClient(main.app)
     client.post("/game/reset")
+    # Clear default reset players so individual tests start with an empty roster
+    main.game_state.players.clear()
+    main.game_state.turn_order.clear()
+    main.game_state.next_player_id = 1
+    main.save_game_state()
+
+
+def test_reset_game_prepopulates_default_players():
+    client = TestClient(main.app)
+    res = client.post("/game/reset")
+    assert res.status_code == 200
+    state = client.get("/game/state").json()
+    names = [p["name"] for p in state["players"]]
+    assert names == ["Andrew", "Mother", "Kirsty", "Father"]
+    assert state["turn_order"] == [1, 2, 3, 4]
+    assert state["current_turn_index"] == 0
+    for p in state["players"]:
+        assert p["cash"] == 1500
+        assert p["position"] == 0
+        assert p["automation"]["min_cash_reserve"] == 200
 
 
 def test_board_and_versions():

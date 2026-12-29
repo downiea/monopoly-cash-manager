@@ -419,6 +419,13 @@ function App() {
 
   const resetGame = async () => {
     await handleApiCall('/game/reset', 'POST')
+    setTransferDialogOpen(false)
+    setTransferFrom('')
+    setTransferTo('')
+    setTransferAmount('')
+    setSelectedPlayer(null)
+    setTransferPropertyTo('')
+    setTransferPropertyPrice('')
   }
 
   const setGameVersion = async (version: string) => {
@@ -878,7 +885,17 @@ function App() {
           </div>
         )}
 
-        <Dialog open={transferDialogOpen} onOpenChange={setTransferDialogOpen}>
+        <Dialog
+          open={transferDialogOpen}
+          onOpenChange={(open) => {
+            setTransferDialogOpen(open)
+            if (!open) {
+              setTransferFrom('')
+              setTransferTo('')
+              setTransferAmount('')
+            }
+          }}
+        >
           <DialogContent>
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
